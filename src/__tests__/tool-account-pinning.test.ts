@@ -19,7 +19,7 @@ type Result = { content: { type: "text"; text: string }[]; isError?: boolean };
 
 let users = 0;
 
-async function setup() {
+async function setup(protectedMode = false) {
   const user = `pinning-${++users}`;
   /** What each account's client was asked to do, by session string. */
   const done: string[] = [];
@@ -56,6 +56,22 @@ async function setup() {
     }
     markUnhealthy() {
       unhealthy.push(this.session);
+    }
+    async getMe() {
+      return { id: "111" };
+    }
+    async resolveChat() {
+      const { Api } = await import("teleproto");
+      const { returnBigInt } = await import("teleproto/Helpers.js");
+      return new Api.User({ id: returnBigInt(42), accessHash: returnBigInt(5) });
+    }
+    getClient() {
+      return {
+        sendMessage: async (_: unknown, opts: { message: string }) => {
+          done.push(opts.message);
+          return { id: 5 };
+        },
+      };
     }
     async deleteMessages(_chatId: string, ids: number[]) {
       done.push(this.session);
@@ -94,11 +110,18 @@ async function setup() {
     assert.ok(data, body);
     return JSON.parse(data.slice(5)).result as Result;
   };
-  await rpc("initialize", {
-    protocolVersion: "2025-03-26",
-    capabilities: {},
-    clientInfo: { name: "test", version: "1" },
-  });
+  // Destructive tool tests need the legacy catalog. Set it only during registration.
+  const previous = config.protectedMode;
+  config.protectedMode = protectedMode;
+  try {
+    await rpc("initialize", {
+      protocolVersion: "2025-03-26",
+      capabilities: {},
+      clientInfo: { name: "test", version: "1" },
+    });
+  } finally {
+    config.protectedMode = previous;
+  }
   const call = (name: string, args: unknown) => rpc("tools/call", { name, arguments: args });
   return {
     user,
@@ -107,6 +130,8 @@ async function setup() {
     done,
     audit,
     unhealthy,
+    call,
+    rpc,
     remove: () => call("telegram-delete-message", { chatId: "@someone", messageIds: [11] }),
     switchTo: (identifier: string) => call("telegram-accounts-switch", { identifier }),
     onCheck: (fn: (client: StubTelegram) => Promise<void> | void) => {
@@ -118,6 +143,40 @@ async function setup() {
 const textOf = (r: Result) => r.content[0]?.text ?? "";
 
 describe("a tool call stays with the account it was made for", () => {
+  it("protects the real MCP catalog and applies policy changes to an open session", async () => {
+    const t = await setup(true);
+    const { tools } = (await t.rpc("tools/list", {})) as unknown as {
+      tools: { name: string; annotations: { readOnlyHint: boolean } }[];
+    };
+    assert.equal(tools.length, 12);
+    assert.equal(tools.find((x) => x.name === "telegram-send-message")?.annotations.readOnlyHint, false);
+    assert.ok(!tools.some((x) => x.name === "telegram-forward-message"));
+    let checked = false;
+    t.onCheck(() => {
+      checked = true;
+    });
+    await t.call("telegram-download-media", {
+      chatId: "42",
+      messageId: 1,
+      downloadId: "dl_0123456789abcdef0123456789abcdef",
+    });
+    assert.ok(checked, "even ticket reads must connect before protected getMe");
+    const send = () => t.call("telegram-send-message", { chatId: "@target", text: "hello" });
+    for (const field of ["topicId", "replyTo", "parseMode", "quoteText", "effect", "signature"]) {
+      const rejected = await t.call("telegram-send-message", { chatId: "@target", text: "hello", [field]: 42 });
+      assert.equal(rejected.isError, true, field);
+    }
+    assert.match(textOf(await send()), /Not sent/);
+    assert.deepEqual(t.done, []);
+    const { ChatAcl } = await import("../chat-acl.js");
+    const acl = new ChatAcl(t.sessions.getDb(), t.user, "111", t.sessions.getAccountAttachmentId(t.user, 0) ?? "");
+    assert.equal(acl.pending().length, 1);
+    acl.save({ peer: "", read: "allow", send: "allow", signature: "Bot" });
+    assert.match(textOf(await send()), /Sent/);
+    acl.save({ peer: "42", read: "deny", send: "inherit", signature: "" });
+    assert.equal((await send()).isError, true);
+    assert.deepEqual(t.done, ["hello\n\nBot"]);
+  });
   it("runs on the active account when nothing changes", async () => {
     const t = await setup();
     assert.notEqual((await t.remove()).isError, true);

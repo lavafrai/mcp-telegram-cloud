@@ -5,6 +5,10 @@ import { render } from "../pages/settings.js";
 const base = { username: "overpod", enabled: false, todayCount: 3, dailyLimit: 0 };
 
 describe("settings page render (SSR)", () => {
+  it("links to chat permissions only in protected mode", () => {
+    expect(render({ ...base, locale: "ru", protectedMode: true })).toContain('href="/my/permissions"');
+    expect(render({ ...base, locale: "en", protectedMode: false })).not.toContain("/my/permissions");
+  });
   it("emits a full HTML document", () => {
     const html = render({ ...base, locale: "en" });
     expect(html.startsWith("<!DOCTYPE html>")).toBe(true);

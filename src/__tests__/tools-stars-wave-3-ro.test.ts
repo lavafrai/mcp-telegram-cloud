@@ -76,6 +76,12 @@ describe("Wave 3 RO Stars — read-only Stars wallet/gifts/subscriptions (opt-in
         server,
         () => ({}) as TelegramService,
         async () => null,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        { protectedMode: false },
       );
       const registered = (server as unknown as { _registeredTools?: Record<string, unknown> })._registeredTools ?? {};
       for (const name of STARS_RO_TOOLS) {
@@ -140,6 +146,12 @@ describe("Wave 3 RO Stars — read-only Stars wallet/gifts/subscriptions (opt-in
         server,
         () => ({}) as TelegramService,
         async () => null,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        { protectedMode: false },
       );
       const registered = (server as unknown as { _registeredTools?: Record<string, unknown> })._registeredTools ?? {};
       for (const name of STARS_RO_TOOLS) {

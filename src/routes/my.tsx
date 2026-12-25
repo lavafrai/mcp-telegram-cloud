@@ -4,6 +4,7 @@ import { Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { config } from "../config.js";
 import { readBrowserSessionToken } from "../cookie-handler.js";
+import { withDeadline } from "../deadline.js";
 import type { DestructiveGuard } from "../destructive-guard.js";
 import type { DownloadStore } from "../download-store.js";
 import { sanitizeFileName } from "../filename.js";
@@ -21,8 +22,10 @@ import {
 } from "../media-queue.js";
 import type { OAuthProvider } from "../oauth.js";
 import { AuditPage } from "../pages/AuditPage.js";
+import { dialogChoices, PermissionsPage, permissionContext } from "../pages/PermissionsPage.js";
 import { SettingsPage } from "../pages/SettingsPage.js";
 import { UploadsPage, type UploadsPageProps } from "../pages/UploadsPage.js";
+import { resolveTarget, sendPlain } from "../protected-tools.js";
 import { getClientIp, makeUploadRateLimit } from "../rate-limit.js";
 import { detectRequestLocale, islandScripts, reactPagesAvailable, renderReactPage } from "../react-pages.js";
 import type { SessionManager } from "../session-manager.js";
@@ -411,6 +414,74 @@ export function createMyRoutes(deps: MyRoutesDeps): Hono {
     },
   );
 
+  app.on(["GET", "POST"], "/permissions", async (c) => {
+    const owner = requireUser(c, deps);
+    if (!owner) return unauthorizedRedirect(c);
+    if (!config.protectedMode) return c.text("Chat ACL disabled", 404);
+    c.header("Cache-Control", "private, no-store");
+    const post = c.req.method === "POST";
+    if (post && !originMatchesIssuer(c.req.header("origin") ?? c.req.header("referer") ?? ""))
+      return c.text("forbidden", 403);
+    const id = Number(c.req.query("account") ?? deps.sessions.getActiveAccountId(owner));
+    const accounts = deps.sessions.listAccounts(owner).map((a) => a.accountId);
+    if (!accounts.includes(id)) return c.notFound();
+    try {
+      const { check, telegram, me, acl } = await withDeadline(
+        "permissions.account",
+        config.telegramConnectTimeoutMs,
+        () => permissionContext(deps.sessions, owner, id),
+      );
+      if (!post) {
+        const names = await withDeadline("permissions.dialogs", 15000, () => dialogChoices(telegram)).catch(
+          () => new Map<string, string>(),
+        );
+        check();
+        return c.html(
+          <PermissionsPage
+            acl={acl}
+            names={names}
+            accounts={accounts}
+            id={id}
+            me={`${me.firstName ?? ""} (${me.id})`}
+            ru={detectRequestLocale(c) === "ru"}
+            notice={c.req.query("ok")}
+          />,
+        );
+      }
+      const form = await c.req.formData();
+      const field = (key: string) => String(form.get(key) ?? "");
+      const fresh = () => {
+        check();
+        if (field("attachment") !== acl.attachment || field("revision") !== String(acl.revision())) throw Error();
+      };
+      fresh();
+      const action = field("action");
+      if (action === "rule" || action === "defaults") {
+        const peer = action === "rule" ? field("peer").trim() : "";
+        if (action === "rule" && !peer) return c.text("Missing peer", 400);
+        acl.save({ peer, read: field("read"), send: field("send"), signature: field("signature") });
+      } else if (action === "approve" || action === "reject") {
+        const { peer, text } = acl.take(field("request"));
+        if (action === "approve") {
+          const target = await withDeadline("permissions.resolve", 15000, () => resolveTarget(telegram, peer));
+          fresh();
+          if (target.peer !== peer || acl.policy(peer).send !== "ask") throw Error();
+          await withDeadline("permissions.send", 30000, () => sendPlain(telegram, target, text));
+        }
+      } else return c.text("Unknown action", 400);
+      logger.info("Chat permissions", {
+        component: "tools",
+        event: "acl.browser",
+        userId: logUser(owner),
+        scope: String(id),
+        outcome: action,
+      });
+      return c.redirect(`/my/permissions?account=${id}&ok=${action === "approve" ? "sent" : "saved"}`, 303);
+    } catch {
+      return c.text("Request invalid, expired or unavailable. Check Telegram before retrying.", 409);
+    }
+  });
+
   app.get("/settings", async (c) => {
     const userId = requireUser(c, deps);
     if (!userId) return unauthorizedRedirect(c);
@@ -432,7 +503,12 @@ export function createMyRoutes(deps: MyRoutesDeps): Hono {
     if (reactPagesAvailable()) {
       const html = await renderReactPage(
         "settings",
-        settingsReactProps(props, ok, detectRequestLocale(c), islandScripts("language-switcher")),
+        settingsReactProps(
+          { ...props, protectedMode: config.protectedMode },
+          ok,
+          detectRequestLocale(c),
+          islandScripts("language-switcher"),
+        ),
       );
       return c.html(html);
     }

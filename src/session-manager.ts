@@ -3,6 +3,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { TelegramService } from "@overpod/mcp-telegram/service";
 import { StringSession } from "teleproto/sessions/index.js";
 import { isAuthErrorMessage } from "./auth-errors.js";
+import { migrateAcl } from "./chat-acl.js";
 import { CLOUD_CLIENT_INFO } from "./cloud-client-info.js";
 import { config } from "./config.js";
 import { decryptSecret, encryptionEnabled, encryptSecret, hashToken, isEncrypted, isHashedToken } from "./crypto.js";
@@ -163,6 +164,7 @@ export class SessionManager {
     // Zero freed pages: without this, a session string replaced by its encrypted form (or
     // a deleted row) stays readable in the file's free pages, i.e. in any disk snapshot.
     this.db.exec("PRAGMA secure_delete = ON");
+    migrateAcl(this.db);
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS user_sessions (
         user_id TEXT PRIMARY KEY,

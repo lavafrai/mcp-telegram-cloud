@@ -58,6 +58,13 @@ function collectCloudWhitelist(): Set<string> {
       server,
       () => ({}) as TelegramService,
       async () => null,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      // Parity tracks all cloud definitions. Protected registration has an exact catalog test.
+      { protectedMode: false },
     );
     const registered = (server as unknown as { _registeredTools?: Record<string, unknown> })._registeredTools;
     if (!registered) {

@@ -2,6 +2,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { ShapeOutput, ZodRawShapeCompat } from "@modelcontextprotocol/sdk/server/zod-compat.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import type { TelegramService } from "@overpod/mcp-telegram/service";
+import { z } from "zod";
 import { isTelegramAuthError } from "./auth-errors.js";
 import { type CallerLogFields, callerLogFields } from "./caller-log-fields.js";
 // Aliased: `config` is shadowed by a local per-tool registration object below.
@@ -87,6 +88,9 @@ export interface ToolAnnotations {
 }
 
 export interface ToolDeps {
+  readonly expired?: () => boolean;
+  readonly checkedMedia?: import("teleproto").Api.Message;
+  readonly mediaAllowed?: () => boolean;
   readonly telegram: TelegramService;
   /** Owner of the active MCP session. Set by mcp-handler.ts; absent in unit-test fixtures
    * that exercise tools not requiring user identity. Phase X upload tools require it. */
@@ -118,6 +122,8 @@ export interface ToolDefinition<TShape extends ZodRawShapeCompat = ZodRawShapeCo
    */
   title?: string;
   inputSchema?: TShape;
+  strictInput?: boolean;
+  scanLimit?: number;
   annotations: ToolAnnotations;
   /** Skip requireConnection() — tool handles disconnected state itself (e.g. telegram-status). */
   skipRequireConnection?: boolean;
@@ -405,7 +411,7 @@ export function registerAllTools(server: McpServer, tools: readonly ToolDefiniti
       title: string;
       description: string;
       annotations: ToolAnnotations & { title?: string };
-      inputSchema?: ZodRawShapeCompat;
+      inputSchema?: ZodRawShapeCompat | z.ZodObject;
     } = {
       title: tool.title ?? deriveTitle(tool.name),
       description: tool.description,
@@ -416,7 +422,8 @@ export function registerAllTools(server: McpServer, tools: readonly ToolDefiniti
     // and flagged all 174 tools without it. Additive only: the value is identical and no
     // hint changes, so the tool contract under OpenAI review is untouched.
     config.annotations = { ...tool.annotations, title: config.title };
-    if (tool.inputSchema) config.inputSchema = tool.inputSchema;
+    if (tool.inputSchema)
+      config.inputSchema = tool.strictInput ? z.strictObject(tool.inputSchema as z.ZodRawShape) : tool.inputSchema;
 
     // Gated set, not the raw hint: CONFIRMED_WRITE tools carry destructiveHint for the
     // host's confirmation prompt but must not require the destructive opt-in.
@@ -478,7 +485,9 @@ export function registerAllTools(server: McpServer, tools: readonly ToolDefiniti
       // share it, and limits must not cut review accounts (directory-review guardrail 4).
       if (
         opts.userId !== undefined &&
-        isHeavyCall(tool.name, limit) &&
+        (tool.scanLimit !== undefined
+          ? appConfig.heavyCallLimit > 0 && tool.scanLimit > appConfig.heavyCallLimit
+          : isHeavyCall(tool.name, limit)) &&
         opts.sessions?.isReviewAccount(opts.userId) !== true
       ) {
         waitStart = Date.now();
@@ -640,8 +649,10 @@ export function registerAllTools(server: McpServer, tools: readonly ToolDefiniti
                 isError: true,
               };
             }
-            const result = await withDeadline(`tool:${tool.name}`, toolBudgetMs(tool.name), () => {
-              const work = tool.handler(args, deps);
+            const budget = toolBudgetMs(tool.name);
+            const expires = budget > 0 ? Date.now() + budget : Infinity;
+            const result = await withDeadline(`tool:${tool.name}`, budget, () => {
+              const work = tool.handler(args, { ...deps, expired: () => Date.now() >= expires });
               // The deadline only stops us waiting; the fetch keeps running and keeps the
               // heap busy, so the slot is freed when the work itself settles.
               slot?.holdUntil(work);

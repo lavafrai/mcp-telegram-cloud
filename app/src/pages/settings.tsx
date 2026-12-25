@@ -5,6 +5,7 @@ import { createTranslator, getMessages } from "../i18n/index.js";
 import { baseCss } from "../theme.js";
 
 export type SettingsProps = {
+  protectedMode?: boolean;
   locale: string;
   username: string;
   enabled: boolean;
@@ -39,6 +40,9 @@ function SettingsPage(props: SettingsProps) {
           </div>
           <LanguageSwitcher current={locale} label={t("common.languageLabel")} />
         </header>
+        {props.protectedMode && (
+          <a href="/my/permissions">{locale === "ru" ? "Права доступа к чатам" : "Chat permissions"} →</a>
+        )}
 
         {notice || flash ? (
           <div className="flash">

@@ -109,6 +109,11 @@ export const SettingsPage: FC<SettingsPageProps> = ({ username, enabled, todayCo
     >
       <div class={cx(card, settingsCard)}>
         <h1 class={title}>Settings</h1>
+        {config.protectedMode && (
+          <a href="/my/permissions" class={inlineLink}>
+            Chat permissions →
+          </a>
+        )}
         <p class={subtitle}>
           Signed in as <strong>@{username}</strong>
         </p>

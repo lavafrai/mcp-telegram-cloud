@@ -645,6 +645,7 @@ async function handleMcpRequestInner(
     recordDestructive,
     {
       userId,
+      protectedMode: config.protectedMode,
       uploads,
       downloads,
       openUrl: openUrlStream,
