@@ -51,7 +51,12 @@ export class ChatAcl {
     const rows = this.db
       .query("SELECT peer,read,send,edit,signature FROM chat_rules WHERE scope=? AND peer IN ('',?)")
       .all(this.scope, peer) as Rule[];
-    const global = rows.find((r) => !r.peer) ?? { read: "allow", send: "ask", edit: "deny", signature: defaultSignature };
+    const global = rows.find((r) => !r.peer) ?? {
+      read: "allow",
+      send: "ask",
+      edit: "deny",
+      signature: defaultSignature,
+    };
     const rule = rows.find((r) => r.peer === peer);
     const read = (!rule || rule.read === "inherit" ? global.read : rule.read) === "allow";
     const send = !rule || rule.send === "inherit" ? global.send : rule.send;
@@ -93,7 +98,8 @@ export class ChatAcl {
   request(peer: string, text: string, edit?: EditSnapshot) {
     this.db.transaction(() => {
       this.db.run("DELETE FROM chat_pending WHERE expires<=?", [Date.now()]);
-      if (this.policy(peer)[edit ? "edit" : "send"] !== "ask" || this.pending().length >= 20) throw Error("Cannot queue");
+      if (this.policy(peer)[edit ? "edit" : "send"] !== "ask" || this.pending().length >= 20)
+        throw Error("Cannot queue");
       this.db.run("INSERT INTO chat_pending VALUES(?,?,?,?,?,?)", [
         `${edit ? "approval3-edit" : "approval2"}:${randomUUID()}`,
         this.scope,

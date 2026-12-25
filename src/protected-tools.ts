@@ -39,8 +39,7 @@ export async function resolveTarget(service: TelegramService, ref: string) {
 }
 type Target = Awaited<ReturnType<typeof resolveTarget>>;
 function plainText(body: string, signature?: string) {
-  if (!body.trim() || /[\u202a-\u202e\u2066-\u2069]/u.test(body) || body.includes("\0"))
-    throw Error("Invalid message");
+  if (!body.trim() || /[\u202a-\u202e\u2066-\u2069]/u.test(body) || body.includes("\0")) throw Error("Invalid message");
   const message = signature === undefined ? body : `${body}\n\n${signature}`;
   if (message.length > 4096 || signature?.trim() === "") throw Error("Invalid signed message");
   return message;
@@ -295,14 +294,14 @@ export function protectedTool(tool: ToolDefinition): ToolDefinition | null {
           }
         : listingTool
           ? {
-            description: `${tool.description} Returns filtered JSON. If present, pass nextCursor as cursor with unchanged filters. Scans are bounded. Narrow the date range or chat for deeper searches.`,
-            inputSchema: {
-              ...tool.inputSchema,
-              skip: z.number().int().nonnegative().max(299).optional(),
-              cursor: z.string().uuid().optional(),
-            },
-          }
-        : {}),
+              description: `${tool.description} Returns filtered JSON. If present, pass nextCursor as cursor with unchanged filters. Scans are bounded. Narrow the date range or chat for deeper searches.`,
+              inputSchema: {
+                ...tool.inputSchema,
+                skip: z.number().int().nonnegative().max(299).optional(),
+                cursor: z.string().uuid().optional(),
+              },
+            }
+          : {}),
     handler: async (args, deps) => {
       const audit = (decision: string) =>
         logger.info("Chat access", {

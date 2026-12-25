@@ -459,7 +459,13 @@ export function createMyRoutes(deps: MyRoutesDeps): Hono {
       if (action === "rule" || action === "defaults") {
         const peer = action === "rule" ? field("peer").trim() : "";
         if (action === "rule" && !peer) return c.text("Missing peer", 400);
-        acl.save({ peer, read: field("read"), send: field("send"), edit: field("edit"), signature: field("signature") });
+        acl.save({
+          peer,
+          read: field("read"),
+          send: field("send"),
+          edit: field("edit"),
+          signature: field("signature"),
+        });
       } else if (action === "approve" || action === "reject") {
         const { peer, text, edit } = acl.take(field("request"));
         if (action === "approve") {

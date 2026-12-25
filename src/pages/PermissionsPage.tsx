@@ -101,7 +101,9 @@ export const PermissionsPage: FC<{
             </p>
             {r.edit && (
               <>
-                <p>{t("Original message", "Исходное сообщение")} #{r.edit.messageId}</p>
+                <p>
+                  {t("Original message", "Исходное сообщение")} #{r.edit.messageId}
+                </p>
                 <pre dir="auto">{r.edit.original}</pre>
                 <p>{t("New text", "Новый текст")}</p>
               </>
