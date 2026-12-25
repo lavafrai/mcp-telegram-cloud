@@ -763,6 +763,6 @@ export function registerAllTools(server: McpServer, tools: readonly ToolDefiniti
           toolCallsInFlight--;
         }
       },
-    );;
+    );
   }
 }
