@@ -12,6 +12,7 @@ import { Api } from "teleproto";
 import { contentSecurityPolicy, securityHeaders } from "../middleware/security-headers.js";
 import type { MyRoutesDeps } from "../routes/my.js";
 import type { ToolDeps } from "../tool-registry.js";
+import { UploadStore } from "../upload-store.js";
 
 const { ChatAcl, migrateAcl, defaultSignature } = await import("../chat-acl.js");
 const { protectedTool } = await import("../protected-tools.js");
@@ -28,7 +29,12 @@ function fixture() {
   const acl = new ChatAcl(db, "owner", "111", "attachment");
   const sent: string[] = [];
   const edited: string[] = [];
+  const attachments: Api.messages.SendMedia[] = [];
+  const uploads = new UploadStore(600000);
   const client = {
+    invoke: async (request: Api.messages.SendMedia) => {
+      attachments.push(request);
+    },
     sendMessage: async (_: unknown, opts: { message: string; formattingEntities: unknown[] }) => {
       assert.deepEqual(opts.formattingEntities, []);
       sent.push(opts.message);
@@ -87,6 +93,7 @@ function fixture() {
     telegram,
     sessions,
     downloads,
+    uploads,
   } as unknown as ToolDeps;
   const call = async (name: string, args: Record<string, unknown> = {}) => {
     const t = TOOLS.find((x) => x.name === `telegram-${name}`);
@@ -96,7 +103,7 @@ function fixture() {
     return tool.handler(args, deps);
   };
   const deny = () => acl.save({ peer: "2", read: "deny", send: "allow", signature: "" });
-  return { acl, db, sent, edited, call, deny, client, sessions, downloads, telegram };
+  return { acl, db, sent, edited, call, deny, client, sessions, downloads, telegram, uploads, attachments };
 }
 it("pins the reviewed catalog and blocks every other tool", () => {
   assert.deepEqual(
@@ -107,6 +114,7 @@ it("pins the reviewed catalog and blocks every other tool", () => {
       "accounts-current",
       "accounts-list",
       "accounts-switch",
+      "create-upload-link",
       "download-media",
       "edit-message",
       "get-unread",
@@ -115,6 +123,7 @@ it("pins the reviewed catalog and blocks every other tool", () => {
       "search-chats",
       "search-global",
       "search-messages",
+      "send-file",
       "send-message",
       "view-media",
     ],
@@ -150,6 +159,49 @@ it("uses independent edit permissions and rejects incoming or stale edits", asyn
   assert.equal(acl.pending()[0]?.edit?.original, "original");
   assert.equal(acl.take(acl.pending()[0].id).edit?.messageId, 1);
   assert.equal(edited.length, 1);
+});
+it("enforces Send ACL and consumes only the exact approved attachment", async () => {
+  const { acl, call, uploads, attachments, telegram } = fixture();
+  const file = {
+    kind: "uploaded-file" as const,
+    size: 12,
+    fileName: "photo.jpg",
+    mimeType: "image/jpeg",
+    inputFile: new Api.InputFile({ id: returnBigInt(1), parts: 1, name: "photo.jpg", md5Checksum: "" }),
+  };
+  const upload = (accountId = 0) =>
+    uploads.put("owner", { accountId, canUse: () => true }, file, "image/jpeg", "photo.jpg").id;
+  const uploadId = upload();
+  const args = { chatId: "3", uploadId, caption: "caption", photo: true };
+  await call("send-file", args);
+  assert.equal(attachments.length, 0);
+  assert.equal(acl.pending()[0]?.media?.uploadId, uploadId);
+  assert.equal(acl.pending()[0]?.media?.name, "photo.jpg");
+  const pending = acl.take(acl.pending()[0].id);
+  const { sendAttachment, resolveTarget } = await import("../protected-tools.js");
+  assert.ok(pending.media);
+  const target = await resolveTarget(telegram as unknown as ToolDeps["telegram"], "3");
+  await sendAttachment(
+    telegram as unknown as ToolDeps["telegram"],
+    target,
+    uploads,
+    "owner",
+    0,
+    pending.media,
+    pending.text,
+    () => true,
+  );
+  assert.ok(attachments[0].media instanceof Api.InputMediaUploadedPhoto);
+  assert.equal(attachments[0].message, "caption");
+  assert.equal(uploads.resolve("owner", uploadId), null);
+  acl.save({ peer: "3", read: "allow", send: "allow", signature: "" });
+  assert.equal((await call("send-file", args)).isError, true);
+  assert.equal((await call("send-file", { ...args, uploadId: upload(1) })).isError, true);
+  assert.equal((await call("send-file", { ...args, uploadId: upload(), photo: false })).isError, undefined);
+  assert.equal(attachments[1].message, `caption\n\n${defaultSignature}`);
+  assert.ok(attachments[1].media instanceof Api.InputMediaUploadedDocument);
+  acl.save({ peer: "3", read: "deny", send: "allow", signature: "" });
+  assert.equal((await call("send-file", { ...args, uploadId: upload() })).isError, true);
 });
 it("isolates accounts, enforces read veto, and invalidates pending requests", () => {
   const { acl, db, deny } = fixture();

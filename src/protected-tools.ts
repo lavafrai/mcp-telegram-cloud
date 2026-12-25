@@ -1,15 +1,17 @@
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import type { TelegramService } from "@overpod/mcp-telegram/service";
 import { Api } from "teleproto";
+import { returnBigInt } from "teleproto/Helpers.js";
 import { getInputPeer, getPeerId } from "teleproto/Utils.js";
 import { z } from "zod";
 import { isTelegramAuthError } from "./auth-errors.js";
-import { ChatAcl, type EditSnapshot } from "./chat-acl.js";
+import { ChatAcl, type EditSnapshot, type MediaSnapshot } from "./chat-acl.js";
 import { logger, logUser } from "./logger.js";
 import { capMessageLimit } from "./message-limit.js";
 import type { ToolDefinition, ToolDeps } from "./tool-registry.js";
 import { sanitize, textResult } from "./tools/helpers.js";
+import type { UploadStore } from "./upload-store.js";
 
 // This is the complete protected catalog. A new upstream tool gets no access.
 const catalog = new Map([
@@ -20,6 +22,8 @@ const catalog = new Map([
   ["telegram-search-messages", "history"],
   ["telegram-read-messages", "history"],
   ["telegram-send-message", "send"],
+  ["telegram-send-file", "attachment"],
+  ["telegram-create-upload-link", "upload"],
   ["telegram-edit-message", "edit"],
   ["telegram-download-media", "media"],
   ["telegram-view-media", "media"],
@@ -126,6 +130,56 @@ export async function editPlain(
   });
 }
 
+function captionText(body: string, signature?: string) {
+  const caption = signature === undefined ? body : body ? plainText(body, signature) : signature;
+  if (caption.length > 1024 || /[\u202a-\u202e\u2066-\u2069\0]/u.test(caption)) throw Error("Invalid caption");
+  return caption;
+}
+
+export async function sendAttachment(
+  service: TelegramService,
+  target: Target,
+  uploads: UploadStore,
+  owner: string,
+  accountId: number,
+  media: MediaSnapshot,
+  body: string,
+  valid: () => boolean,
+  signature?: string,
+) {
+  const caption = captionText(body, signature);
+  const found = uploads.resolve(owner, media.uploadId);
+  const client = service.getClient();
+  if (
+    !found ||
+    !client ||
+    found.accountId !== accountId ||
+    found.file.fileName !== media.name ||
+    found.file.size !== media.size ||
+    !valid()
+  )
+    throw Error("Attachment unavailable");
+  if (media.photo && !["image/jpeg", "image/png"].includes(found.file.mimeType ?? "")) throw Error("Invalid photo");
+  const file = found.file.inputFile;
+  const input = media.photo
+    ? new Api.InputMediaUploadedPhoto({ file })
+    : new Api.InputMediaUploadedDocument({
+        file,
+        mimeType: found.file.mimeType ?? "application/octet-stream",
+        attributes: [new Api.DocumentAttributeFilename({ fileName: media.name })],
+        forceFile: true,
+      });
+  if (!uploads.consume(owner, media.uploadId)) throw Error("Attachment unavailable");
+  await client.invoke(
+    new Api.messages.SendMedia({
+      peer: target.input,
+      media: input,
+      message: caption,
+      randomId: returnBigInt(randomBytes(8).readBigInt64LE().toString()),
+    }),
+  );
+}
+
 type Args = {
   chatId?: string;
   messageId?: number;
@@ -140,6 +194,9 @@ type Args = {
   maxDate?: number;
   filterType?: string;
   text?: string;
+  uploadId?: string;
+  caption?: string;
+  photo?: boolean;
 };
 
 const SCAN_LIMIT = 300;
@@ -275,7 +332,8 @@ export function protectedTool(tool: ToolDefinition): ToolDefinition | null {
     ...tool,
     // Protected downloads must authenticate the active account before getMe.
     skipConnectionFor: undefined,
-    strictInput: kind === "send" || kind === "edit",
+    skipRequireConnection: false,
+    strictInput: ["send", "edit", "attachment", "upload"].includes(kind),
     scanLimit: listingTool ? SCAN_LIMIT : undefined,
     ...(kind === "send"
       ? {
@@ -283,25 +341,36 @@ export function protectedTool(tool: ToolDefinition): ToolDefinition | null {
             "Send plain text. Automatic sends include the account signature. Pending requests require browser approval. Do not retry pending sends.",
           inputSchema: { chatId: z.string().min(1), text: z.string().min(1).max(4096) },
         }
-      : kind === "edit"
+      : kind === "attachment"
         ? {
-            description: "Edit your own existing plain-text message. Automatic edits include the account signature.",
+            description:
+              "Send an uploaded document or JPEG/PNG photo. Upload the bytes first with telegram-create-upload-link. Automatic sends include the account signature in the caption. Pending requests require browser approval; do not retry.",
             inputSchema: {
               chatId: z.string().min(1),
-              messageId: z.number().int().positive(),
-              text: z.string().min(1).max(4096),
+              uploadId: z.string().regex(/^upl_[a-f0-9]{32}$/),
+              caption: z.string().max(1024).optional(),
+              photo: z.boolean().optional(),
             },
           }
-        : listingTool
+        : kind === "edit"
           ? {
-              description: `${tool.description} Returns filtered JSON. If present, pass nextCursor as cursor with unchanged filters. Scans are bounded. Narrow the date range or chat for deeper searches.`,
+              description: "Edit your own existing plain-text message. Automatic edits include the account signature.",
               inputSchema: {
-                ...tool.inputSchema,
-                skip: z.number().int().nonnegative().max(299).optional(),
-                cursor: z.string().uuid().optional(),
+                chatId: z.string().min(1),
+                messageId: z.number().int().positive(),
+                text: z.string().min(1).max(4096),
               },
             }
-          : {}),
+          : listingTool
+            ? {
+                description: `${tool.description} Returns filtered JSON. If present, pass nextCursor as cursor with unchanged filters. Scans are bounded. Narrow the date range or chat for deeper searches.`,
+                inputSchema: {
+                  ...tool.inputSchema,
+                  skip: z.number().int().nonnegative().max(299).optional(),
+                  cursor: z.string().uuid().optional(),
+                },
+              }
+            : {}),
     handler: async (args, deps) => {
       const audit = (decision: string) =>
         logger.info("Chat access", {
@@ -342,10 +411,46 @@ async function enforce(
     sessions.getSession(userId, id) === telegram &&
     !deps.expired?.();
   if (!valid()) throw Error();
-  const target = ["media", "send", "edit", "history"].includes(kind)
+  const target = ["media", "send", "edit", "history", "attachment"].includes(kind)
     ? await resolveTarget(telegram, a.chatId ?? "")
     : undefined;
   if (!valid() || (target && !acl.policy(target.peer).read)) throw Error();
+  if (kind === "upload") {
+    const result = await tool.handler(a, deps);
+    if (!valid()) throw Error();
+    return result;
+  }
+  if (kind === "attachment" && target) {
+    const { send, signature } = acl.policy(target.peer);
+    const uploads = deps.uploads;
+    if (send === "deny" || !uploads || !a.uploadId) throw Error();
+    const found = uploads.resolve(userId, a.uploadId);
+    if (!found || found.accountId !== id) throw Error();
+    const media = { uploadId: a.uploadId, name: found.file.fileName, size: found.file.size, photo: a.photo === true };
+    if (media.photo && !["image/jpeg", "image/png"].includes(found.file.mimeType ?? "")) throw Error();
+    const body = sanitize(a.caption ?? "");
+    captionText(body, send === "allow" ? signature : undefined);
+    if (send === "ask") {
+      acl.request(target.peer, body, undefined, media);
+      audit("ask");
+      return textResult(
+        `Not sent. Review within five minutes at ${deps.baseUrl}/my/permissions?account=${id}. Do not retry.`,
+      );
+    }
+    await sendAttachment(
+      telegram,
+      target,
+      uploads,
+      userId,
+      id,
+      media,
+      body,
+      () => valid() && acl.policy(target.peer).send === "allow",
+      signature,
+    );
+    audit("automatic");
+    return textResult("Attachment sent.");
+  }
   let result: CallToolResult;
   if (kind === "send" && target) {
     const { send, signature } = acl.policy(target.peer);

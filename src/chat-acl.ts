@@ -6,7 +6,8 @@ export const defaultSignature = "— Отправлено ИИ-ассистен�
 export const peerPattern = /^-?[1-9]\d{0,18}$/;
 type Rule = { peer: string; read: string; send: string; edit: string; signature: string };
 export type EditSnapshot = { messageId: number; original: string; date: number; editDate: number | null };
-type Pending = { id: string; peer: string; body: string; expires: number; edit?: EditSnapshot };
+export type MediaSnapshot = { uploadId: string; name: string; size: number; photo: boolean };
+type Pending = { id: string; peer: string; body: string; expires: number; edit?: EditSnapshot; media?: MediaSnapshot };
 
 export function migrateAcl(db: Database) {
   db.exec(`
@@ -95,17 +96,17 @@ export class ChatAcl {
       this.db.run("DELETE FROM chat_pending WHERE scope=?", [this.scope]);
     })();
   }
-  request(peer: string, text: string, edit?: EditSnapshot) {
+  request(peer: string, text: string, edit?: EditSnapshot, media?: MediaSnapshot) {
     this.db.transaction(() => {
       this.db.run("DELETE FROM chat_pending WHERE expires<=?", [Date.now()]);
       if (this.policy(peer)[edit ? "edit" : "send"] !== "ask" || this.pending().length >= 20)
         throw Error("Cannot queue");
       this.db.run("INSERT INTO chat_pending VALUES(?,?,?,?,?,?)", [
-        `${edit ? "approval3-edit" : "approval2"}:${randomUUID()}`,
+        `${edit ? "approval3-edit" : media ? "approval3-media" : "approval2"}:${randomUUID()}`,
         this.scope,
         this.attachment,
         peer,
-        encryptSecret(JSON.stringify({ text, ...(edit && { edit }) })),
+        encryptSecret(JSON.stringify({ text, ...(edit && { edit }), ...(media && { media }) })),
         Date.now() + 300000,
       ]);
     })();
@@ -113,13 +114,20 @@ export class ChatAcl {
   pending() {
     const rows = this.db
       .query(
-        "SELECT id,peer,body,expires FROM chat_pending WHERE scope=? AND attachment=? AND expires>? AND (id GLOB 'approval2:*' OR id GLOB 'approval3-edit:*') ORDER BY expires",
+        "SELECT id,peer,body,expires FROM chat_pending WHERE scope=? AND attachment=? AND expires>? AND (id GLOB 'approval2:*' OR id GLOB 'approval3-edit:*' OR id GLOB 'approval3-media:*') ORDER BY expires",
       )
       .all(this.scope, this.attachment, Date.now()) as Pending[];
     return rows.flatMap((r) => {
       try {
         const decoded = pendingBody(r.id, r.body);
-        return [{ ...r, body: decoded.text, ...(decoded.edit && { edit: decoded.edit }) }];
+        return [
+          {
+            ...r,
+            body: decoded.text,
+            ...(decoded.edit && { edit: decoded.edit }),
+            ...(decoded.media && { media: decoded.media }),
+          },
+        ];
       } catch {
         return [];
       } // An unreadable row must never block other approvals.
@@ -128,7 +136,7 @@ export class ChatAcl {
   take(id: string) {
     const row = this.db
       .query(
-        "DELETE FROM chat_pending WHERE id=? AND (id GLOB 'approval2:*' OR id GLOB 'approval3-edit:*') AND scope=? AND attachment=? AND expires>? RETURNING peer,body",
+        "DELETE FROM chat_pending WHERE id=? AND (id GLOB 'approval2:*' OR id GLOB 'approval3-edit:*' OR id GLOB 'approval3-media:*') AND scope=? AND attachment=? AND expires>? RETURNING peer,body",
       )
       .get(id, this.scope, this.attachment, Date.now()) as Pending | null;
     if (!row) throw Error("Invalid request");
@@ -140,10 +148,25 @@ export class ChatAcl {
 
 // Wrap before encryptSecret, whose no-key path passes through plaintext.
 // Legacy unframed requests expire within five minutes and cannot be approved.
-function pendingBody(id: string, body: string): { text: string; edit?: EditSnapshot } {
+function pendingBody(id: string, body: string): { text: string; edit?: EditSnapshot; media?: MediaSnapshot } {
   const decoded = JSON.parse(decryptSecret(body));
   if (typeof decoded?.text !== "string") throw Error("Invalid approval");
-  if (id.startsWith("approval2:") && decoded.edit === undefined) return { text: decoded.text };
+  if (id.startsWith("approval2:") && decoded.edit === undefined && decoded.media === undefined)
+    return { text: decoded.text };
+  if (id.startsWith("approval3-media:")) {
+    const media = decoded.media;
+    if (
+      decoded.edit !== undefined ||
+      !media ||
+      !/^upl_[a-f0-9]{32}$/.test(media.uploadId) ||
+      typeof media.name !== "string" ||
+      !Number.isSafeInteger(media.size) ||
+      media.size <= 0 ||
+      typeof media.photo !== "boolean"
+    )
+      throw Error("Invalid media approval");
+    return { text: decoded.text, media };
+  }
   const edit = decoded.edit;
   if (
     !id.startsWith("approval3-edit:") ||

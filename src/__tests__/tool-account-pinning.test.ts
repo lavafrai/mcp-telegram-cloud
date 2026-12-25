@@ -148,7 +148,7 @@ describe("a tool call stays with the account it was made for", () => {
     const { tools } = (await t.rpc("tools/list", {})) as unknown as {
       tools: { name: string; annotations: { readOnlyHint: boolean } }[];
     };
-    assert.equal(tools.length, 12);
+    assert.equal(tools.length, 15);
     assert.equal(tools.find((x) => x.name === "telegram-send-message")?.annotations.readOnlyHint, false);
     assert.ok(!tools.some((x) => x.name === "telegram-forward-message"));
     let checked = false;

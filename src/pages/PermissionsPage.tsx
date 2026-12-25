@@ -108,6 +108,12 @@ export const PermissionsPage: FC<{
                 <p>{t("New text", "Новый текст")}</p>
               </>
             )}
+            {r.media && (
+              <p>
+                {r.media.photo ? t("Photo", "Фото") : t("Document", "Документ")}: <bdi>{r.media.name}</bdi> (
+                {r.media.size} bytes)
+              </p>
+            )}
             <pre dir="auto">{r.body}</pre>
             <form method="post">
               {hidden}

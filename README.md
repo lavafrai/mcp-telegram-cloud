@@ -46,7 +46,7 @@ need a rule for its new ID. Choose Inherit twice to remove a rule.
 
 ### Protected catalog
 
-All names below have the `telegram-` prefix. Only 13 of the 188 cloud
+All names below have the `telegram-` prefix. Only 15 of the 188 cloud
 definitions are registered. New definitions are excluded by default.
 
 | Tools | Behavior |
@@ -56,9 +56,10 @@ definitions are registered. New definitions are excluded by default.
 | read-messages, search-messages, search-global | Filtered original messages with peer, ID, date and text |
 | view-media, download-media | Verified message owner and source, photos and documents only |
 | send-message | Plain text to one resolved peer |
+| create-upload-link, send-file | Upload and send a document or JPEG/PNG photo to an allowed peer |
 | edit-message | Edit your own original plain-text message, subject to independent edit policy |
 
-Protected sends accept only `chatId` and `text`. Unknown arguments including
+Protected text sends accept only `chatId` and `text`. Attachments accept `chatId`, `uploadId`, an optional `caption` and `photo` (true for JPEG/PNG photos). Upload the bytes first with `telegram-create-upload-link`. Attachments use the same Send ACL, exact single-use upload ID and caption in browser approvals, and the automatic signature in captions. Unknown arguments including
 `topicId` and `replyTo` fail validation before queuing or sending.
 After upgrading, submit any outstanding legacy approvals again.
 
@@ -82,7 +83,7 @@ delivered to a client or cancel a Telegram request already dispatched.
 Native forwarding is disabled for all source/destination combinations because
 it cannot carry the mandatory signature. Other excluded paths include folders,
 topics, comments, updates, drafts, scheduled messages, member and profile
-lookups, message links, exports, upload-based sends and destructive actions.
+lookups, message links, exports, other upload-based sends and destructive actions.
 The destructive toggle does not expand the protected catalog.
 
 Editing is independently controlled by Edit (Deny, Ask, Allow). Existing rules

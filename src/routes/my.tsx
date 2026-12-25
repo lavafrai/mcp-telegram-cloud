@@ -25,7 +25,7 @@ import { AuditPage } from "../pages/AuditPage.js";
 import { dialogChoices, PermissionsPage, permissionContext } from "../pages/PermissionsPage.js";
 import { SettingsPage } from "../pages/SettingsPage.js";
 import { UploadsPage, type UploadsPageProps } from "../pages/UploadsPage.js";
-import { editPlain, resolveTarget, sendPlain } from "../protected-tools.js";
+import { editPlain, resolveTarget, sendAttachment, sendPlain } from "../protected-tools.js";
 import { getClientIp, makeUploadRateLimit } from "../rate-limit.js";
 import { detectRequestLocale, islandScripts, reactPagesAvailable, renderReactPage } from "../react-pages.js";
 import type { SessionManager } from "../session-manager.js";
@@ -467,7 +467,7 @@ export function createMyRoutes(deps: MyRoutesDeps): Hono {
           signature: field("signature"),
         });
       } else if (action === "approve" || action === "reject") {
-        const { peer, text, edit } = acl.take(field("request"));
+        const { peer, text, edit, media } = acl.take(field("request"));
         if (action === "approve") {
           const target = await withDeadline("permissions.resolve", 15000, () => resolveTarget(telegram, peer));
           fresh();
@@ -478,6 +478,13 @@ export function createMyRoutes(deps: MyRoutesDeps): Hono {
               editPlain(telegram, target, acl, me.id, edit, text, () => {
                 fresh();
                 return Date.now() < expires && acl.policy(peer).edit === "ask";
+              }),
+            );
+          } else if (media) {
+            await withDeadline("permissions.attachment", 30000, () =>
+              sendAttachment(telegram, target, uploads, owner, id, media, text, () => {
+                fresh();
+                return acl.policy(peer).send === "ask";
               }),
             );
           } else await withDeadline("permissions.send", 30000, () => sendPlain(telegram, target, text));
