@@ -25,8 +25,8 @@ const transports = new Map<string, WebStandardStreamableHTTPServerTransport>();
 /** Download tickets shared by MCP chunk reads and HTTP downloads; lost on restart. */
 export const downloads = new DownloadStore();
 
-/** Map of MCP session ID → userId (to track which user owns which session) */
-const sessionOwners = new Map<string, string>();
+/** Bind each transport to its user and OAuth client, including elicitation replies. */
+const sessionOwners = new Map<string, { userId: string; clientId: string }>();
 
 /** Count of active MCP sessions per userId */
 const activeSessionCount = new Map<string, number>();
@@ -141,6 +141,7 @@ export function _trackFullSessionForTest(
   // biome-ignore lint/suspicious/noExplicitAny: test-only mock
   mockTransport: any,
   lastActivityMs: number,
+  clientId = "",
 ): void {
   if (sessionClient.has(sid)) {
     throw new Error(`_trackFullSessionForTest: sid "${sid}" already tracked — likely a test bug`);
@@ -148,7 +149,7 @@ export function _trackFullSessionForTest(
   sessionClient.set(sid, client);
   activeSessionsByClient.set(client, (activeSessionsByClient.get(client) ?? 0) + 1);
   transports.set(sid, mockTransport);
-  sessionOwners.set(sid, userId);
+  sessionOwners.set(sid, { userId, clientId });
   activeSessionCount.set(userId, (activeSessionCount.get(userId) ?? 0) + 1);
   lastActivity.set(sid, lastActivityMs);
 }
@@ -260,7 +261,7 @@ export function reapIdleSessions(nowMs: number = Date.now()): number {
     if (nowMs - seen <= threshold) continue;
 
     const transport = transports.get(sid);
-    const userId = sessionOwners.get(sid) ?? "unknown";
+    const userId = sessionOwners.get(sid)?.userId ?? "unknown";
     const cls = sessionClient.get(sid) ?? "other";
     logger.info(`Reaping idle MCP session: ${sid}`, {
       component: "cloud",
@@ -363,12 +364,13 @@ export async function handleMcpRequest(
   userId: string,
   clientName: string,
   req: Request,
+  clientId = "",
 ): Promise<Response> {
   // Counted around every path below, including the error paths, so a throw
   // cannot leak a permanently "in-flight" request and block shutdown forever.
   inFlightRequests++;
   try {
-    return await handleMcpRequestInner(sessions, usage, destructive, uploads, userId, clientName, req);
+    return await handleMcpRequestInner(sessions, usage, destructive, uploads, userId, clientName, req, clientId);
   } finally {
     inFlightRequests--;
   }
@@ -382,6 +384,7 @@ async function handleMcpRequestInner(
   userId: string,
   clientName: string,
   req: Request,
+  clientId = "",
 ): Promise<Response> {
   // Check for existing session via header
   const sessionId = req.headers.get("mcp-session-id");
@@ -400,8 +403,9 @@ async function handleMcpRequestInner(
 
   if (sessionId && transports.has(sessionId)) {
     // A valid token for B must never reuse the McpServer wired to A.
-    if (sessionOwners.get(sessionId) !== userId) {
-      return new Response("MCP session belongs to another user", { status: 403 });
+    const owner = sessionOwners.get(sessionId);
+    if (owner?.userId !== userId || owner.clientId !== clientId) {
+      return new Response("MCP session belongs to another user or OAuth client", { status: 403 });
     }
     const transport = transports.get(sessionId);
     if (transport) {
@@ -435,7 +439,7 @@ async function handleMcpRequestInner(
     keepAliveMs: MCP_SSE_KEEP_ALIVE_MS,
     onsessioninitialized: (sid) => {
       transports.set(sid, transport);
-      sessionOwners.set(sid, userId);
+      sessionOwners.set(sid, { userId, clientId });
       activeSessionCount.set(userId, (activeSessionCount.get(userId) ?? 0) + 1);
       sessionClient.set(sid, clientClass);
       activeSessionsByClient.set(clientClass, (activeSessionsByClient.get(clientClass) ?? 0) + 1);
@@ -653,6 +657,7 @@ async function handleMcpRequestInner(
       baseUrl: config.issuer,
       onToolTimeout,
       clientName,
+      clientId,
     },
   );
 

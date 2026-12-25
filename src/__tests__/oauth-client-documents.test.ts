@@ -155,7 +155,11 @@ describe("signing in with a document URL", () => {
     expect(t.clients()).toBe(1);
 
     const pair = t.exchange(CLAUDE_CODE, callback, location.href);
-    expect(t.oauth.validateToken(pair?.access_token ?? "")).toEqual({ userId: USER, clientName: "Claude Code" });
+    expect(t.oauth.validateToken(pair?.access_token ?? "")).toEqual({
+      userId: USER,
+      clientName: "Claude Code",
+      clientId: CLAUDE_CODE,
+    });
     const next = t.oauth.refreshAccessToken({ refreshToken: pair?.refresh_token ?? "", clientId: CLAUDE_CODE });
     expect(next).not.toBeNull();
 

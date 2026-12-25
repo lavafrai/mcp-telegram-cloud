@@ -59,6 +59,7 @@ export function registerMcpRoutes(app: Hono, { oauth, sessions, usage, destructi
   const handler = async (c: Context) => {
     let userId: string | null = null;
     let clientName = "";
+    let clientId = "";
 
     // Identity comes ONLY from a validated OAuth Bearer token. Never trust a
     // request header for the user id: userId is a *public* identifier (Telegram
@@ -73,6 +74,7 @@ export function registerMcpRoutes(app: Hono, { oauth, sessions, usage, destructi
       if (tokenInfo) {
         userId = tokenInfo.userId;
         clientName = tokenInfo.clientName;
+        clientId = tokenInfo.clientId;
       }
     }
 
@@ -93,7 +95,7 @@ export function registerMcpRoutes(app: Hono, { oauth, sessions, usage, destructi
       );
     }
 
-    return handleMcpRequest(sessions, usage, destructive, uploads, userId, clientName, c.req.raw);
+    return handleMcpRequest(sessions, usage, destructive, uploads, userId, clientName, c.req.raw, clientId);
   };
 
   app.all("/mcp", handler);
