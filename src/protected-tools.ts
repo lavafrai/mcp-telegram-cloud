@@ -60,9 +60,9 @@ export function visible(acl: ChatAcl, m: Api.Message, expected?: string) {
     m.replyTo?.quoteText
   )
     return false;
+  // A private dialog with the author has no bearing on this chat.
   const peer = getPeerId(m.peerId);
   if ((expected && peer !== expected) || !acl.policy(peer).read) return false;
-  if (m.fromId && acl.policy(getPeerId(m.fromId)).explicitDeny) return false;
   return !m.entities?.some(
     (e) =>
       e instanceof Api.MessageEntityMentionName ||

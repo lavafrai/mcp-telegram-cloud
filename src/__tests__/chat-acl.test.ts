@@ -138,9 +138,7 @@ it("checks canonical peers before calls and filters mixed pages before skip", as
   }
   const forwarded = msg(3, "SECRET");
   forwarded.fwdFrom = new Api.MessageFwdHeader({ date: 1 });
-  const authored = msg(3, "SECRET");
-  authored.fromId = new Api.PeerUser({ userId: returnBigInt(2) });
-  client.iterMessages = () => [forwarded, authored, msg(3, "visible")];
+  client.iterMessages = () => [forwarded, msg(3, "visible")];
   const page = JSON.stringify(await call("read-messages", { chatId: "3" }));
   assert.match(page, /visible/);
   assert.doesNotMatch(page, /SECRET/);
@@ -246,16 +244,23 @@ it("round-trips envelope-looking plaintext and isolates broken pending rows", ()
     assert.equal(acl.take(pending.id).text, text);
   }
 });
-it("allows ordinary participants in an allowed group but honors explicit author denials", async () => {
+it("keeps group posts visible when the same author’s private chat is denied", async () => {
   const { acl, call, client, deny } = fixture();
   acl.save({ peer: "", read: "deny", send: "deny", signature: "Bot" });
   acl.save({ peer: "-7", read: "allow", send: "inherit", signature: "" });
   const m = msg(2, "member");
   m.peerId = new Api.PeerChat({ chatId: returnBigInt(7) });
   m.fromId = new Api.PeerUser({ userId: returnBigInt(2) });
-  client.iterMessages = () => [m];
+  const dm = msg(2, "private text");
+  dm.fromId = m.fromId;
+  client.iterMessages = () => [dm, m];
   assert.match(JSON.stringify(await call("search-global", { query: "test" })), /member/);
   deny();
+  const result = JSON.stringify(await call("search-global", { query: "test" }));
+  assert.match(result, /member/);
+  assert.doesNotMatch(result, /private text/);
+  assert.equal((await call("read-messages", { chatId: "2" })).isError, true);
+  acl.save({ peer: "-7", read: "deny", send: "inherit", signature: "" });
   assert.doesNotMatch(JSON.stringify(await call("search-global", { query: "test" })), /member/);
 });
 it("bounds scans and resumes after a fully filtered page without rescanning", async () => {

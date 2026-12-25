@@ -51,7 +51,6 @@ export class ChatAcl {
     const send = !rule || rule.send === "inherit" ? global.send : rule.send;
     return {
       read,
-      explicitDeny: rule?.read === "deny",
       send: read && (send === "allow" || send === "ask") ? send : "deny",
       signature: global.signature,
     };

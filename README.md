@@ -67,9 +67,9 @@ Pass `nextCursor` as `cursor` with unchanged filters, even after an empty
 page. Omit `skip` when resuming. Cursors are single-use, expire after 60
 seconds and share a 32-entry process-local cache. Restart the query if the
 cursor expires, another instance receives the request or the policy changes.
-The cloud layer checks the source chat before formatting. An explicit
-author denial hides their posts. A default deny on private chats still lets
-participants speak in an allowed group. The filter conservatively skips
+Permissions apply to the chat containing each message. Denying a private
+dialog leaves that person’s posts in allowed groups visible.
+The filter conservatively skips
 forwards, cross-peer replies, quotes, links and mentions even in allowed dialogs.
 Manually copied text, names and media in allowed chats cannot reliably be
 attributed to their original source. Revocation cannot recall data already
