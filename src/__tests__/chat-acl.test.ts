@@ -47,13 +47,19 @@ function fixture() {
     resolveChat: async (ref: string) => user(ref === "@alias" ? 2 : Number(ref)),
     openMedia: () => {},
     uploadStream: () => {},
-    getMediaInfo: async () => ({
-      kind: "document",
-      fileId: "doc",
-      size: 42,
-      mimeType: "audio/ogg",
-      fileName: "test.ogg",
-    }),
+    async loadMediaMessage(_peer: string, _id: number) {
+      throw Error("Second lookup");
+    },
+    async getMediaInfo(peer: string, id: number) {
+      await this.loadMediaMessage(peer, id);
+      return {
+        kind: "document",
+        fileId: "doc",
+        size: 42,
+        mimeType: "audio/ogg",
+        fileName: "test.ogg",
+      };
+    },
   };
   const sessions = {
     getDb: () => db,
@@ -227,4 +233,106 @@ it("does not accept an unrelated private message by its account-wide media ID", 
   const r = await call("download-media", { chatId: "4", messageId: 1, file: true });
   assert.equal(r.isError, true);
   assert.ok(!r.structuredContent);
+});
+
+it("round-trips envelope-looking plaintext and isolates broken pending rows", () => {
+  const { acl, db } = fixture();
+  acl.request("3", "old");
+  db.run("UPDATE chat_pending SET body='v1:broken'");
+  for (const text of ["v1:hello", "v2:any", "approval2:v1:foo"]) {
+    acl.request("3", text);
+    const [pending] = acl.pending();
+    assert.equal(pending.body, text);
+    assert.equal(acl.take(pending.id).text, text);
+  }
+});
+it("allows ordinary participants in an allowed group but honors explicit author denials", async () => {
+  const { acl, call, client, deny } = fixture();
+  acl.save({ peer: "", read: "deny", send: "deny", signature: "Bot" });
+  acl.save({ peer: "-7", read: "allow", send: "inherit", signature: "" });
+  const m = msg(2, "member");
+  m.peerId = new Api.PeerChat({ chatId: returnBigInt(7) });
+  m.fromId = new Api.PeerUser({ userId: returnBigInt(2) });
+  client.iterMessages = () => [m];
+  assert.match(JSON.stringify(await call("search-global", { query: "test" })), /member/);
+  deny();
+  assert.doesNotMatch(JSON.stringify(await call("search-global", { query: "test" })), /member/);
+});
+it("bounds scans and resumes after a fully filtered page without rescanning", async () => {
+  const { client, call, deny } = fixture();
+  deny();
+  let count = 0;
+  const source = Array.from({ length: 301 }, (_, i) => (i === 300 ? msg(3, "visible") : msg(2, "SECRET")));
+  client.iterMessages = () =>
+    new Proxy(source, {
+      get(a, k) {
+        if (typeof k === "string" && /^\d+$/.test(k)) count++;
+        return Reflect.get(a, k);
+      },
+    });
+  const args = { limit: 1, query: "test" };
+  const page = await call("search-global", args);
+  assert.equal(count, 300);
+  const first = page.content[0];
+  assert.ok(first.type === "text");
+  const { rows, nextCursor } = JSON.parse(first.text);
+  assert.deepEqual(rows, []);
+  const resume = () => call("search-global", { ...args, cursor: nextCursor });
+  assert.match(JSON.stringify(await resume()), /visible/);
+  assert.equal(count, 301);
+  assert.equal((await resume()).isError, true);
+});
+it("propagates Telegram auth failures and masks other errors", async () => {
+  const { telegram, call } = fixture();
+  const revoked = Object.assign(new Error("RPC"), { errorMessage: "SESSION_REVOKED" });
+  telegram.getMe = async () => {
+    throw revoked;
+  };
+  await assert.rejects(call("list-chats"), (e) => e === revoked);
+  telegram.getMe = async () => {
+    throw Error("SECRET");
+  };
+  assert.doesNotMatch(JSON.stringify(await call("list-chats")), /SECRET/);
+});
+it("uses the checked document for both real SDK metadata and bounded preview", async () => {
+  const { TelegramService } = await import("@overpod/mcp-telegram/service");
+  const { telegram, client, call, downloads } = fixture();
+  let reads = 0;
+  const m = msg(3, "file");
+  m.media = new Api.MessageMediaDocument({
+    document: new Api.Document({
+      id: returnBigInt(77),
+      accessHash: returnBigInt(9),
+      size: returnBigInt(3),
+      mimeType: "image/jpeg",
+      attributes: [],
+      date: 1,
+      fileReference: Buffer.alloc(0),
+      dcId: 1,
+    }),
+  });
+  client.getMessages = async () => {
+    reads++;
+    return [reads === 1 ? m : msg(3, "replacement")];
+  };
+  Object.assign(client, {
+    downloadMedia: async (message: Api.Message) => {
+      assert.equal(message, m);
+      return Buffer.from([255, 216, 255]);
+    },
+  });
+  Object.setPrototypeOf(telegram, TelegramService.prototype);
+  Object.assign(telegram, {
+    connected: true,
+    client,
+    openMedia: TelegramService.prototype.openMedia,
+    getMediaInfo: TelegramService.prototype.getMediaInfo,
+  });
+  const ticket = await call("download-media", { chatId: "3", messageId: 1, file: true });
+  assert.equal(downloads.get("owner", String(ticket.structuredContent?.downloadId))?.fileId, "document:77:9");
+  assert.equal(reads, 1);
+  reads = 0;
+  const preview = await call("view-media", { chatId: "3", messageId: 1, full: true });
+  assert.equal(preview.content[0].type, "image");
+  assert.equal(reads, 1);
 });

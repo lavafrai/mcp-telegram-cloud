@@ -36,7 +36,7 @@ export interface MessageMedia {
 export async function openMessageMedia(
   chatId: string,
   messageId: number,
-  { telegram, userId, sessions, sourceAccountId, sourceAttachmentId, mediaAllowed }: ToolDeps,
+  { telegram, userId, sessions, sourceAccountId, sourceAttachmentId, mediaAllowed, checkedMedia }: ToolDeps,
 ): Promise<MessageMedia> {
   if (!userId || !sessions) throw new MediaError("SERVER_MISCONFIGURED", "Media is unavailable on this server.");
   const { accountId, canRead: attached } = accountBinding(sessions, userId, sourceAccountId, sourceAttachmentId);
@@ -45,7 +45,26 @@ export async function openMessageMedia(
   const queued = <T>(run: (telegram: TelegramService, signal: AbortSignal) => Promise<T>) =>
     previewQueue.runWithDeadline(
       userId,
-      (signal) => run(telegram, signal),
+      async (signal) => {
+        if (!mediaAllowed) return run(telegram, signal);
+        if (!checkedMedia || !canRead()) throw Error("Unavailable media");
+        // Core 1.56.4 resolves metadata and bounded previews via loadMediaMessage.
+        // Supply the checked object on a per-operation receiver. Never mutate the
+        // pooled service. Fail closed if a core update bypasses the lookup hook.
+        let used = false;
+        const pinned: TelegramService = Object.create(telegram, {
+          loadMediaMessage: {
+            value: async (peer: string, id: number) => {
+              if (peer !== chatId || id !== messageId || !canRead()) throw Error("Media changed");
+              used = true;
+              return checkedMedia;
+            },
+          },
+        });
+        const result = await run(pinned, signal);
+        if (!used || !canRead()) throw Error("Unverified media");
+        return result;
+      },
       mediaTimeouts.stepMs,
       "DOWNLOAD_FAILED",
       () => markWedged(sessions, userId, telegram),

@@ -1,8 +1,10 @@
+import { randomUUID } from "node:crypto";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import type { TelegramService } from "@overpod/mcp-telegram/service";
 import { Api } from "teleproto";
 import { getInputPeer, getPeerId } from "teleproto/Utils.js";
 import { z } from "zod";
+import { isTelegramAuthError } from "./auth-errors.js";
 import { ChatAcl } from "./chat-acl.js";
 import { logger, logUser } from "./logger.js";
 import { capMessageLimit } from "./message-limit.js";
@@ -60,7 +62,7 @@ export function visible(acl: ChatAcl, m: Api.Message, expected?: string) {
     return false;
   const peer = getPeerId(m.peerId);
   if ((expected && peer !== expected) || !acl.policy(peer).read) return false;
-  if (m.fromId && !acl.policy(getPeerId(m.fromId)).read) return false;
+  if (m.fromId && acl.policy(getPeerId(m.fromId)).explicitDeny) return false;
   return !m.entities?.some(
     (e) =>
       e instanceof Api.MessageEntityMentionName ||
@@ -75,6 +77,7 @@ type Args = {
   downloadId?: string;
   limit?: number;
   skip?: number;
+  cursor?: string;
   offsetId?: number;
   offsetDate?: number;
   query?: string;
@@ -84,6 +87,18 @@ type Args = {
   text?: string;
 };
 
+const SCAN_LIMIT = 300;
+type Page = { skip: number; stream: AsyncGenerator<object | null>; key: string; expires: number; client: unknown };
+// Hold the SDK iterator, never expose offsets or peer IDs of filtered records.
+// Single use and bounded both in time and count. Recheck ACL on every resume.
+const pages = new Map<string, Page>();
+function savePage(page: Page) {
+  const id = randomUUID();
+  if (pages.size >= 32) pages.delete(pages.keys().next().value as string);
+  pages.set(id, page);
+  setTimeout(() => pages.delete(id), 60000).unref();
+  return id;
+}
 async function listing(
   kind: string,
   name: string,
@@ -99,57 +114,98 @@ async function listing(
   if (!Number.isInteger(limit) || limit < 1) throw Error();
   let skip = a.skip ?? 0;
   const rows: object[] = [];
-  if (kind === "dialogs") {
-    for await (const d of client.iterDialogs({ offsetDate: a.offsetDate, limit: undefined })) {
-      if (!valid()) throw Error();
-      if (!d.entity) continue;
-      const peer = getPeerId(d.entity);
-      if (!acl.policy(peer).read || !d.name) continue;
-      if (name === "telegram-get-unread" && !d.unreadCount) continue;
-      const type = d.isUser ? "private" : d.isGroup ? "group" : "channel";
-      if (
-        a.filterType === "contact_requests"
-          ? !(d.entity instanceof Api.User && !d.entity.contact && !d.entity.bot && !d.entity.self)
-          : a.filterType && a.filterType !== type
-      )
-        continue;
-      if (
-        a.query &&
-        ![d.name, "username" in d.entity ? d.entity.username : ""].some((x) =>
-          x?.toLowerCase().includes(a.query?.toLowerCase().replace(/^@/, "") ?? ""),
-        )
-      )
-        continue;
-      if (skip > 0) {
-        skip--;
-        continue;
-      }
-      rows.push({ peer, name: d.name, type, unread: d.unreadCount });
-      if (rows.length === limit) break;
+
+  const key = JSON.stringify([
+    acl.scope,
+    acl.attachment,
+    acl.revision(),
+    name,
+    target?.peer,
+    a.query,
+    a.filterType,
+    a.offsetId,
+    a.offsetDate,
+    a.minDate,
+    a.maxDate,
+  ]);
+  const page = a.cursor ? pages.get(a.cursor) : undefined;
+  if (a.cursor) {
+    if (!page || page.client !== client || page.key !== key || page.expires <= Date.now() || skip) throw Error();
+    skip = page.skip;
+    pages.delete(a.cursor);
+  }
+  const stream = page?.stream ?? scan();
+  for (let seen = 0; seen < SCAN_LIMIT; seen++) {
+    if (!valid()) throw Error();
+    const item = await stream.next();
+    if (!valid()) throw Error();
+    if (item.done) return textResult(sanitize(JSON.stringify({ rows })));
+    if (!item.value) continue;
+    if (skip) {
+      skip--;
+      continue;
     }
-  } else {
-    for await (const m of client.iterMessages(target?.input, {
-      limit: undefined,
-      offsetId: a.offsetId ?? 0,
-      offsetDate: a.maxDate ?? 0,
-      search: a.query,
-    })) {
-      if (!valid()) throw Error();
-      if (a.minDate && m.date < a.minDate) break;
-      if (!visible(acl, m, target?.peer) || (a.maxDate && m.date >= a.maxDate)) continue;
-      if (skip > 0) {
-        skip--;
-        continue;
+    rows.push(item.value);
+    if (rows.length === limit) break;
+  }
+  const nextCursor = savePage({ skip, stream, key, client, expires: Date.now() + 60000 });
+  return textResult(sanitize(JSON.stringify({ rows, nextCursor })));
+  async function* scan(): AsyncGenerator<object | null> {
+    if (!client) throw Error();
+    if (kind === "dialogs") {
+      for await (const d of client.iterDialogs({ offsetDate: a.offsetDate, limit: undefined })) {
+        if (!d.entity) {
+          yield null;
+          continue;
+        }
+        const peer = getPeerId(d.entity);
+        if (!acl.policy(peer).read || !d.name) {
+          yield null;
+          continue;
+        }
+        if (name === "telegram-get-unread" && !d.unreadCount) {
+          yield null;
+          continue;
+        }
+        const type = d.isUser ? "private" : d.isGroup ? "group" : "channel";
+        if (
+          a.filterType === "contact_requests"
+            ? !(d.entity instanceof Api.User && !d.entity.contact && !d.entity.bot && !d.entity.self)
+            : a.filterType && a.filterType !== type
+        ) {
+          yield null;
+          continue;
+        }
+        if (
+          a.query &&
+          ![d.name, "username" in d.entity ? d.entity.username : ""].some((x) =>
+            x?.toLowerCase().includes(a.query?.toLowerCase().replace(/^@/, "") ?? ""),
+          )
+        ) {
+          yield null;
+          continue;
+        }
+
+        yield { peer, name: d.name, type, unread: d.unreadCount };
       }
-      rows.push({ peer: getPeerId(m.peerId), id: m.id, date: m.date, text: m.message });
-      if (rows.length === limit) break;
+    } else {
+      for await (const m of client.iterMessages(target?.input, {
+        limit: undefined,
+        offsetId: a.offsetId ?? 0,
+        offsetDate: a.maxDate ?? 0,
+        search: a.query,
+      })) {
+        if (a.minDate && m.date < a.minDate) break;
+        if (!visible(acl, m, target?.peer) || (a.maxDate && m.date >= a.maxDate)) {
+          yield null;
+          continue;
+        }
+
+        yield { peer: getPeerId(m.peerId), id: m.id, date: m.date, text: m.message };
+      }
     }
   }
-  return textResult(
-    sanitize(JSON.stringify({ rows, ...(rows.length === limit && { nextSkip: (a.skip ?? 0) + limit }) })),
-  );
 }
-
 export function protectedTool(tool: ToolDefinition): ToolDefinition | null {
   const kind = catalog.get(tool.name);
   if (!kind) return null;
@@ -157,6 +213,10 @@ export function protectedTool(tool: ToolDefinition): ToolDefinition | null {
   const listingTool = ["dialogs", "history", "global"].includes(kind);
   return {
     ...tool,
+    // Protected downloads must authenticate the active account before getMe.
+    skipConnectionFor: undefined,
+    strictInput: kind === "send",
+    scanLimit: listingTool ? SCAN_LIMIT : undefined,
     ...(kind === "send"
       ? {
           description:
@@ -165,8 +225,12 @@ export function protectedTool(tool: ToolDefinition): ToolDefinition | null {
         }
       : listingTool
         ? {
-            description: `${tool.description} Returns filtered JSON. Repeat with skip=nextSkip and unchanged filters to continue.`,
-            inputSchema: { ...tool.inputSchema, skip: z.number().int().nonnegative().optional() },
+            description: `${tool.description} Returns filtered JSON. Pass nextCursor as cursor with unchanged filters even after an empty page.`,
+            inputSchema: {
+              ...tool.inputSchema,
+              skip: z.number().int().nonnegative().max(299).optional(),
+              cursor: z.string().uuid().optional(),
+            },
           }
         : {}),
     handler: async (args, deps) => {
@@ -182,7 +246,8 @@ export function protectedTool(tool: ToolDefinition): ToolDefinition | null {
       try {
         const result = await enforce(kind, tool, args as Args, deps, audit);
         return result;
-      } catch {
+      } catch (error) {
+        if (isTelegramAuthError(error)) throw error;
         audit("denied");
         return { ...textResult("Access denied or operation unavailable."), isError: true };
       }
@@ -246,7 +311,7 @@ async function enforce(
         return false;
       }
     };
-    result = await tool.handler({ ...a, chatId: target.peer }, { ...deps, mediaAllowed });
+    result = await tool.handler({ ...a, chatId: target.peer }, { ...deps, mediaAllowed, checkedMedia: message });
   } else if (["dialogs", "history", "global"].includes(kind)) {
     result = await listing(kind, tool.name, a, telegram, acl, target, valid);
   } else throw Error();

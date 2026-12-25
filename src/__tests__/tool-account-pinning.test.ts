@@ -151,11 +151,26 @@ describe("a tool call stays with the account it was made for", () => {
     assert.equal(tools.length, 12);
     assert.equal(tools.find((x) => x.name === "telegram-send-message")?.annotations.readOnlyHint, false);
     assert.ok(!tools.some((x) => x.name === "telegram-forward-message"));
+    let checked = false;
+    t.onCheck(() => {
+      checked = true;
+    });
+    await t.call("telegram-download-media", {
+      chatId: "42",
+      messageId: 1,
+      downloadId: "dl_0123456789abcdef0123456789abcdef",
+    });
+    assert.ok(checked, "even ticket reads must connect before protected getMe");
     const send = () => t.call("telegram-send-message", { chatId: "@target", text: "hello" });
+    for (const field of ["topicId", "replyTo", "parseMode", "quoteText", "effect", "signature"]) {
+      const rejected = await t.call("telegram-send-message", { chatId: "@target", text: "hello", [field]: 42 });
+      assert.equal(rejected.isError, true, field);
+    }
     assert.match(textOf(await send()), /Not sent/);
     assert.deepEqual(t.done, []);
     const { ChatAcl } = await import("../chat-acl.js");
     const acl = new ChatAcl(t.sessions.getDb(), t.user, "111", t.sessions.getAccountAttachmentId(t.user, 0) ?? "");
+    assert.equal(acl.pending().length, 1);
     acl.save({ peer: "", read: "allow", send: "allow", signature: "Bot" });
     assert.match(textOf(await send()), /Sent/);
     acl.save({ peer: "42", read: "deny", send: "inherit", signature: "" });

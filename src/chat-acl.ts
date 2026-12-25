@@ -49,7 +49,12 @@ export class ChatAcl {
     const rule = rows.find((r) => r.peer === peer);
     const read = (!rule || rule.read === "inherit" ? global.read : rule.read) === "allow";
     const send = !rule || rule.send === "inherit" ? global.send : rule.send;
-    return { read, send: read && (send === "allow" || send === "ask") ? send : "deny", signature: global.signature };
+    return {
+      read,
+      explicitDeny: rule?.read === "deny",
+      send: read && (send === "allow" || send === "ask") ? send : "deny",
+      signature: global.signature,
+    };
   }
   save({ peer, read, send, signature }: Rule) {
     if (peer && !peerPattern.test(peer)) throw Error("Invalid peer");
@@ -75,11 +80,11 @@ export class ChatAcl {
       this.db.run("DELETE FROM chat_pending WHERE expires<=?", [Date.now()]);
       if (this.policy(peer).send !== "ask" || this.pending().length >= 20) throw Error("Cannot queue");
       this.db.run("INSERT INTO chat_pending VALUES(?,?,?,?,?,?)", [
-        randomUUID(),
+        `approval2:${randomUUID()}`,
         this.scope,
         this.attachment,
         peer,
-        encryptSecret(text),
+        encryptSecret(JSON.stringify({ text })),
         Date.now() + 300000,
       ]);
     })();
@@ -87,16 +92,32 @@ export class ChatAcl {
   pending() {
     const rows = this.db
       .query(
-        "SELECT id,peer,body,expires FROM chat_pending WHERE scope=? AND attachment=? AND expires>? ORDER BY expires",
+        "SELECT id,peer,body,expires FROM chat_pending WHERE scope=? AND attachment=? AND expires>? AND id GLOB 'approval2:*' ORDER BY expires",
       )
       .all(this.scope, this.attachment, Date.now()) as Pending[];
-    return rows.map((r) => ({ ...r, body: decryptSecret(r.body) }));
+    return rows.flatMap((r) => {
+      try {
+        return [{ ...r, body: pendingText(r.body) }];
+      } catch {
+        return [];
+      } // An unreadable row must never block other approvals.
+    });
   }
   take(id: string) {
     const row = this.db
-      .query("DELETE FROM chat_pending WHERE id=? AND scope=? AND attachment=? AND expires>? RETURNING peer,body")
+      .query(
+        "DELETE FROM chat_pending WHERE id=? AND id GLOB 'approval2:*' AND scope=? AND attachment=? AND expires>? RETURNING peer,body",
+      )
       .get(id, this.scope, this.attachment, Date.now()) as Pending | null;
     if (!row || this.policy(row.peer).send !== "ask") throw Error("Invalid request");
-    return { peer: row.peer, text: decryptSecret(row.body) };
+    return { peer: row.peer, text: pendingText(row.body) };
   }
+}
+
+// Wrap before encryptSecret, whose no-key path passes through plaintext.
+// Legacy unframed requests expire within five minutes and cannot be approved.
+function pendingText(body: string): string {
+  const decoded = JSON.parse(decryptSecret(body));
+  if (typeof decoded?.text !== "string") throw Error("Invalid approval");
+  return decoded.text;
 }

@@ -57,12 +57,20 @@ definitions are registered. New definitions are excluded by default.
 | view-media, download-media | Verified message owner and source, photos and documents only |
 | send-message | Plain text to one resolved peer |
 
-Listings return JSON in MCP text. Pass `nextSkip` as `skip` with unchanged
-filters. Hidden rows never count toward the page. Pages rescan live data, so
-changes can cause duplicates or omissions. Deep searches may time out.
-The cloud layer uses the connected TelegramService client's iterators to
-check peer and author before formatting. It conservatively skips forwards,
-cross-peer replies, quotes, links and mentions even in allowed dialogs.
+Protected sends accept only `chatId` and `text`. Unknown arguments including
+`topicId` and `replyTo` fail validation before queuing or sending.
+After upgrading, submit any outstanding legacy approvals again.
+
+Listings return JSON in MCP text. A call examines at most 300 entries and
+takes the heavy-call slot when that budget exceeds the configured threshold.
+Pass `nextCursor` as `cursor` with unchanged filters, even after an empty
+page. Omit `skip` when resuming. Cursors are single-use, expire after 60
+seconds and share a 32-entry process-local cache. Restart the query if the
+cursor expires, another instance receives the request or the policy changes.
+The cloud layer checks the source chat before formatting. An explicit
+author denial hides their posts. A default deny on private chats still lets
+participants speak in an allowed group. The filter conservatively skips
+forwards, cross-peer replies, quotes, links and mentions even in allowed dialogs.
 Manually copied text, names and media in allowed chats cannot reliably be
 attributed to their original source. Revocation cannot recall data already
 delivered to a client or cancel a Telegram request already dispatched.
