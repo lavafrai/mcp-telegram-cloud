@@ -750,15 +750,19 @@ export function registerAllTools(server: McpServer, tools: readonly ToolDefiniti
       );
     };
 
-    server.registerTool(tool.name, config, async (rawArgs: unknown, extra?: { signal?: AbortSignal; requestId?: RequestId }) => {
-      toolCallsInFlight++;
-      try {
-        // With an input schema the SDK passes (args, extra); without one the only argument
-        // is `extra` itself, and no heavy tool lacks a schema.
-        return await invoke(rawArgs, tool.inputSchema ? extra?.signal : undefined, extra?.requestId);
-      } finally {
-        toolCallsInFlight--;
-      }
-    });
+    server.registerTool(
+      tool.name,
+      config,
+      async (rawArgs: unknown, extra?: { signal?: AbortSignal; requestId?: RequestId }) => {
+        toolCallsInFlight++;
+        try {
+          // With an input schema the SDK passes (args, extra); without one the only argument
+          // is `extra` itself, and no heavy tool lacks a schema.
+          return await invoke(rawArgs, tool.inputSchema ? extra?.signal : undefined, extra?.requestId);
+        } finally {
+          toolCallsInFlight--;
+        }
+      },
+    );;
   }
 }
