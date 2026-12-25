@@ -419,8 +419,6 @@ export function createMyRoutes(deps: MyRoutesDeps): Hono {
     if (!owner) return unauthorizedRedirect(c);
     if (!config.protectedMode) return c.text("Chat ACL disabled", 404);
     c.header("Cache-Control", "private, no-store");
-    c.header("X-Frame-Options", "DENY");
-    c.header("Content-Security-Policy", "frame-ancestors 'none'; form-action 'self'; base-uri 'none'");
     const post = c.req.method === "POST";
     if (post && !originMatchesIssuer(c.req.header("origin") ?? c.req.header("referer") ?? ""))
       return c.text("forbidden", 403);

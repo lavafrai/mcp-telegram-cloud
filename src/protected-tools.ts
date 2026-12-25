@@ -88,7 +88,7 @@ type Args = {
 };
 
 const SCAN_LIMIT = 300;
-type Page = { skip: number; stream: AsyncGenerator<object | null>; key: string; expires: number; client: unknown };
+type Page = { stream: AsyncGenerator<object | null>; key: string; expires: number; client: unknown };
 // Hold the SDK iterator, never expose offsets or peer IDs of filtered records.
 // Single use and bounded both in time and count. Recheck ACL on every resume.
 const pages = new Map<string, Page>();
@@ -131,7 +131,6 @@ async function listing(
   const page = a.cursor ? pages.get(a.cursor) : undefined;
   if (a.cursor) {
     if (!page || page.client !== client || page.key !== key || page.expires <= Date.now() || skip) throw Error();
-    skip = page.skip;
     pages.delete(a.cursor);
   }
   const stream = page?.stream ?? scan();
@@ -139,7 +138,7 @@ async function listing(
     if (!valid()) throw Error();
     const item = await stream.next();
     if (!valid()) throw Error();
-    if (item.done) return textResult(sanitize(JSON.stringify({ rows })));
+    if (item.done) break;
     if (!item.value) continue;
     if (skip) {
       skip--;
@@ -148,7 +147,10 @@ async function listing(
     rows.push(item.value);
     if (rows.length === limit) break;
   }
-  const nextCursor = savePage({ skip, stream, key, client, expires: Date.now() + 60000 });
+  // Only visible rows determine continuation. Never reveal that a short
+  // page hit the raw scan budget, or probe beyond a full page for more hits.
+  if (rows.length < limit) return textResult(sanitize(JSON.stringify({ rows })));
+  const nextCursor = savePage({ stream, key, client, expires: Date.now() + 60000 });
   return textResult(sanitize(JSON.stringify({ rows, nextCursor })));
   async function* scan(): AsyncGenerator<object | null> {
     if (!client) throw Error();
@@ -225,7 +227,7 @@ export function protectedTool(tool: ToolDefinition): ToolDefinition | null {
         }
       : listingTool
         ? {
-            description: `${tool.description} Returns filtered JSON. Pass nextCursor as cursor with unchanged filters even after an empty page.`,
+            description: `${tool.description} Returns filtered JSON. If present, pass nextCursor as cursor with unchanged filters. Scans are bounded. Narrow the date range or chat for deeper searches.`,
             inputSchema: {
               ...tool.inputSchema,
               skip: z.number().int().nonnegative().max(299).optional(),

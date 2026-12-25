@@ -63,8 +63,11 @@ After upgrading, submit any outstanding legacy approvals again.
 
 Listings return JSON in MCP text. A call examines at most 300 entries and
 takes the heavy-call slot when that budget exceeds the configured threshold.
-Pass `nextCursor` as `cursor` with unchanged filters, even after an empty
-page. Omit `skip` when resuming. Cursors are single-use, expire after 60
+Only a full page of visible rows gets a cursor. The next page may be empty.
+A short page ends the scan without indicating whether hidden records used
+up the budget. This can omit later visible matches. Narrow the date range
+or search a specific chat to look deeper. Pass `nextCursor` as `cursor`
+with unchanged filters and omit `skip` when resuming. Cursors are single-use, expire after 60
 seconds and share a 32-entry process-local cache. Restart the query if the
 cursor expires, another instance receives the request or the policy changes.
 Permissions apply to the chat containing each message. Denying a private

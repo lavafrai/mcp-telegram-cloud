@@ -7,7 +7,9 @@ process.env.TELEGRAM_API_HASH ??= "test";
 import { Database } from "bun:sqlite";
 import assert from "node:assert/strict";
 import { it } from "node:test";
+import { Hono } from "hono";
 import { Api } from "teleproto";
+import { contentSecurityPolicy, securityHeaders } from "../middleware/security-headers.js";
 import type { MyRoutesDeps } from "../routes/my.js";
 import type { ToolDeps } from "../tool-registry.js";
 
@@ -174,13 +176,18 @@ it("requires browser authority, correct origin and a single-use exact pending me
   await call("send-message", { chatId: "3", text: "<script>alert(1)</script>" });
   assert.deepEqual(sent, []);
   const sid = "a".repeat(64);
-  const app = createMyRoutes({
+  const routes = createMyRoutes({
     sessions,
     oauth: { getBrowserSessionUser: (v: string) => (v === sid ? "owner" : null) },
   } as unknown as MyRoutesDeps);
+  const app = new Hono();
+  app.use("*", securityHeaders);
+  app.route("/", routes);
   const cookie = `tg_sid=${sid}`;
   const page = await app.request("/permissions", { headers: { cookie } });
   assert.equal(page.status, 200);
+  assert.equal(page.headers.get("content-security-policy"), contentSecurityPolicy());
+  assert.equal(page.headers.get("x-frame-options"), "DENY");
   assert.match(await page.text(), /&lt;script&gt;/);
   const body = new URLSearchParams({
     action: "approve",
@@ -196,7 +203,9 @@ it("requires browser authority, correct origin and a single-use exact pending me
       body,
     });
   assert.notEqual((await post(config.issuer, false)).status, 303);
-  assert.equal((await post("https://evil.invalid")).status, 403);
+  const forbidden = await post("https://evil.invalid");
+  assert.equal(forbidden.status, 403);
+  assert.equal(forbidden.headers.get("content-security-policy"), contentSecurityPolicy());
   assert.equal((await post(config.issuer)).status, 303);
   assert.equal((await post(config.issuer)).status, 409);
   assert.deepEqual(sent, ["<script>alert(1)</script>"]);
@@ -263,7 +272,7 @@ it("keeps group posts visible when the same author’s private chat is denied", 
   acl.save({ peer: "-7", read: "deny", send: "inherit", signature: "" });
   assert.doesNotMatch(JSON.stringify(await call("search-global", { query: "test" })), /member/);
 });
-it("bounds scans and resumes after a fully filtered page without rescanning", async () => {
+it("does not signal a raw scan boundary through a cursor", async () => {
   const { client, call, deny } = fixture();
   deny();
   let count = 0;
@@ -280,11 +289,44 @@ it("bounds scans and resumes after a fully filtered page without rescanning", as
   assert.equal(count, 300);
   const first = page.content[0];
   assert.ok(first.type === "text");
-  const { rows, nextCursor } = JSON.parse(first.text);
-  assert.deepEqual(rows, []);
+  assert.deepEqual(JSON.parse(first.text), { rows: [] });
+  client.iterMessages = () => [];
+  assert.deepEqual(await call("search-global", args), page);
+});
+it("does not reveal a hidden tail after a partial or full page", async () => {
+  const { client, call, deny } = fixture();
+  deny();
+  const args = { limit: 2, query: "test" };
+  client.iterMessages = () => [msg(3, "visible")];
+  const partial = await call("search-global", args);
+  const hidden = Array.from({ length: 600 }, () => msg(2, "SECRET"));
+  client.iterMessages = () => [msg(3, "visible"), ...hidden];
+  assert.deepEqual(await call("search-global", args), partial);
+  const full = await call("search-global", { ...args, limit: 1 });
+  const first = full.content[0];
+  assert.ok(first.type === "text");
+  const { nextCursor } = JSON.parse(first.text);
+  assert.ok(nextCursor);
+  const tail = await call("search-global", { ...args, cursor: nextCursor });
+  assert.deepEqual(tail.content, [{ type: "text", text: '{"rows":[]}' }]);
+});
+it("resumes a full visible page without rescanning", async () => {
+  const { client, call, deny } = fixture();
+  deny();
+  let count = 0;
+  client.iterMessages = () => {
+    count++;
+    return [msg(3, "first"), msg(2, "SECRET"), msg(4, "visible")];
+  };
+  const args = { limit: 1, query: "test" };
+  const page = await call("search-global", args);
+  const first = page.content[0];
+  assert.ok(first.type === "text");
+  const { nextCursor } = JSON.parse(first.text);
+  assert.ok(nextCursor);
   const resume = () => call("search-global", { ...args, cursor: nextCursor });
   assert.match(JSON.stringify(await resume()), /visible/);
-  assert.equal(count, 301);
+  assert.equal(count, 1);
   assert.equal((await resume()).isError, true);
 });
 it("propagates Telegram auth failures and masks other errors", async () => {
