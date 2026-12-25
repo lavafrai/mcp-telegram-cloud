@@ -1,6 +1,6 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { ShapeOutput, ZodRawShapeCompat } from "@modelcontextprotocol/sdk/server/zod-compat.js";
-import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+import type { CallToolResult, RequestId } from "@modelcontextprotocol/sdk/types.js";
 import type { TelegramService } from "@overpod/mcp-telegram/service";
 import { z } from "zod";
 import { isTelegramAuthError } from "./auth-errors.js";
@@ -89,6 +89,8 @@ export interface ToolAnnotations {
 
 export interface ToolDeps {
   readonly expired?: () => boolean;
+  readonly cancelled?: () => boolean;
+  readonly confirmSend?: (message: string) => Promise<boolean>;
   readonly checkedMedia?: import("teleproto").Api.Message;
   readonly mediaAllowed?: () => boolean;
   readonly telegram: TelegramService;
@@ -347,6 +349,8 @@ export interface RegisterAllOptions {
   userId?: string;
   /** MCP client name ("Claude", "ChatGPT", …), logged on tool.duration / tool.error. */
   clientName?: string;
+  /** OAuth client ID from the validated bearer token. */
+  clientId?: string;
   /** Phase X: piped through to {@link ToolDeps.uploads}. */
   uploads?: UploadStore;
   downloads?: DownloadStore;
@@ -455,7 +459,7 @@ export function registerAllTools(server: McpServer, tools: readonly ToolDefiniti
       };
     };
 
-    const invoke = async (rawArgs: unknown, signal?: AbortSignal): Promise<CallToolResult> => {
+    const invoke = async (rawArgs: unknown, signal?: AbortSignal, requestId?: RequestId): Promise<CallToolResult> => {
       // The call was made for the account active now. Waiting (for another listing, for the
       // connection) must not hand it another one, whether the user switched accounts or an
       // import replaced the session behind the same account number (a new session gets a new
@@ -533,7 +537,7 @@ export function registerAllTools(server: McpServer, tools: readonly ToolDefiniti
             });
           }
         }
-        return await runTool(args, slot, account);
+        return await runTool(args, slot, account, signal, requestId);
       } finally {
         // The handler took over the slot if it started; otherwise free it now.
         slot?.releaseIfIdle();
@@ -545,6 +549,8 @@ export function registerAllTools(server: McpServer, tools: readonly ToolDefiniti
       args: any,
       slot: HeavySlot | undefined,
       account: CallAccount,
+      signal?: AbortSignal,
+      requestId?: RequestId,
     ): Promise<CallToolResult> => {
       const skipConnection = tool.skipRequireConnection || tool.skipConnectionFor?.(args) === true;
       if (!skipConnection) {
@@ -651,8 +657,44 @@ export function registerAllTools(server: McpServer, tools: readonly ToolDefiniti
             }
             const budget = toolBudgetMs(tool.name);
             const expires = budget > 0 ? Date.now() + budget : Infinity;
+            const confirmSend =
+              tool.name === "telegram-send-message" &&
+              appConfig.inChatApproval &&
+              opts.clientId &&
+              appConfig.inChatApprovalClients.has(opts.clientId) &&
+              requestId !== undefined &&
+              server.server.getClientCapabilities()?.elicitation?.form
+                ? async (message: string) => {
+                    const timeout = Math.min(120000, expires - Date.now() - 1500);
+                    if (timeout <= 0 || signal?.aborted) return false;
+                    try {
+                      const reply = await server.server.elicitInput(
+                        {
+                          mode: "form",
+                          message,
+                          requestedSchema: {
+                            type: "object",
+                            properties: {
+                              confirm: { type: "boolean", title: "Send this exact message", default: false },
+                            },
+                            required: ["confirm"],
+                          },
+                        },
+                        { relatedRequestId: requestId, timeout, ...(signal !== undefined && { signal }) },
+                      );
+                      return reply.action === "accept" && reply.content?.confirm === true;
+                    } catch {
+                      return false;
+                    }
+                  }
+                : undefined;
             const result = await withDeadline(`tool:${tool.name}`, budget, () => {
-              const work = tool.handler(args, { ...deps, expired: () => Date.now() >= expires });
+              const work = tool.handler(args, {
+                ...deps,
+                expired: () => Date.now() >= expires,
+                cancelled: () => signal?.aborted === true,
+                ...(confirmSend !== undefined && { confirmSend }),
+              });
               // The deadline only stops us waiting; the fetch keeps running and keeps the
               // heap busy, so the slot is freed when the work itself settles.
               slot?.holdUntil(work);
@@ -712,15 +754,19 @@ export function registerAllTools(server: McpServer, tools: readonly ToolDefiniti
       );
     };
 
-    server.registerTool(tool.name, config, async (rawArgs: unknown, extra?: { signal?: AbortSignal }) => {
-      toolCallsInFlight++;
-      try {
-        // With an input schema the SDK passes (args, extra); without one the only argument
-        // is `extra` itself, and no heavy tool lacks a schema.
-        return await invoke(rawArgs, tool.inputSchema ? extra?.signal : undefined);
-      } finally {
-        toolCallsInFlight--;
-      }
-    });
+    server.registerTool(
+      tool.name,
+      config,
+      async (rawArgs: unknown, extra?: { signal?: AbortSignal; requestId?: RequestId }) => {
+        toolCallsInFlight++;
+        try {
+          // With an input schema the SDK passes (args, extra); without one the only argument
+          // is `extra` itself, and no heavy tool lacks a schema.
+          return await invoke(rawArgs, tool.inputSchema ? extra?.signal : undefined, extra?.requestId);
+        } finally {
+          toolCallsInFlight--;
+        }
+      },
+    );
   }
 }

@@ -77,6 +77,7 @@ export interface RegisterAllowedToolsExtras {
   onToolTimeout?: OnToolTimeout;
   /** MCP client name, logged on tool.duration / tool.error for per-client attribution. */
   clientName?: string;
+  clientId?: string;
 }
 
 export function registerAllAllowedTools(
@@ -105,6 +106,7 @@ export function registerAllAllowedTools(
     ...(extras?.sessions !== undefined && { sessions: extras.sessions }),
     ...(extras?.baseUrl !== undefined && { baseUrl: extras.baseUrl }),
     ...(extras?.onToolTimeout !== undefined && { onToolTimeout: extras.onToolTimeout }),
+    ...(extras?.clientId !== undefined && { clientId: extras.clientId }),
     ...(extras?.clientName !== undefined && { clientName: extras.clientName }),
   });
 }
