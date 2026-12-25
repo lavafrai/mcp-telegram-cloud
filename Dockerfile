@@ -34,7 +34,12 @@ COPY --from=telegram-lib /telegram/package.json /tmp/core-from-commit.json
 RUN bun -e 'const v = async (p) => (await Bun.file(p).json()).version; \
   const [commit, npm] = [await v("/tmp/core-from-commit.json"), await v("node_modules/@overpod/mcp-telegram/package.json")]; \
   if (commit !== npm) { console.error(`MCP_TELEGRAM_COMMIT builds core ${commit}, bun.lock has ${npm}`); process.exit(1); }'
-COPY --from=telegram-lib /telegram /app/node_modules/@overpod/mcp-telegram
+# Replace only the built code. Copying /telegram/node_modules would introduce a second
+# Teleproto instance and break ACL checks against TL classes from the connected client.
+COPY --from=telegram-lib /telegram/dist /app/node_modules/@overpod/mcp-telegram/dist
+RUN bun -e 'const cloud = await import("teleproto"); \
+  const core = await import(Bun.resolveSync("teleproto", "/app/node_modules/@overpod/mcp-telegram")); \
+  if (cloud.Api.User !== core.Api.User || cloud.Api.Message !== core.Api.Message) throw new Error("Telegram core and ACL must share Teleproto classes");'
 
 # Stage 2b: Build the React backend pages (app/ workspace) — client island
 # bundles + SSR bundles. Needs dev deps (vite, react) so it's a separate stage
