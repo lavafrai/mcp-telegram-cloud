@@ -225,7 +225,7 @@ export function protectedTool(tool: ToolDefinition): ToolDefinition | null {
     ...(kind === "send"
       ? {
           description:
-            "Send plain text. Automatic sends include the account signature. Pending requests require browser approval. Do not retry pending sends.",
+            "Send plain text. Automatic sends include the account signature. Requests may require user approval in chat or browser. Do not retry pending sends.",
           inputSchema: { chatId: z.string().min(1), text: z.string().min(1).max(4096) },
         }
       : listingTool
@@ -268,14 +268,16 @@ async function enforce(
 ): Promise<CallToolResult> {
   const { telegram, sessions, userId, sourceAccountId: id, sourceAttachmentId: attachment } = deps;
   if (!userId || !sessions || id === undefined || !attachment) throw Error();
-  const acl = new ChatAcl(sessions.getDb(), userId, (await telegram.getMe()).id, attachment);
+  const me = await telegram.getMe();
+  const acl = new ChatAcl(sessions.getDb(), userId, me.id, attachment);
   const rev = acl.revision();
   const bound = () => sessions.getAccountAttachmentId(userId, id) === attachment && acl.revision() === rev;
   const valid = () =>
     bound() &&
     sessions.getActiveAccountId(userId) === id &&
     sessions.getSession(userId, id) === telegram &&
-    !deps.expired?.();
+    !deps.expired?.() &&
+    !deps.cancelled?.();
   if (!valid()) throw Error();
   const target = ["media", "send", "history"].includes(kind)
     ? await resolveTarget(telegram, a.chatId ?? "")
@@ -287,6 +289,20 @@ async function enforce(
     const body = sanitize(a.text ?? "");
     if (send === "deny" || !body.trim()) throw Error();
     if (send === "ask") {
+      if (deps.confirmSend) {
+        if (/[\u202a-\u202e\u2066-\u2069]/u.test(body) || body.includes("\0") || body.length > 4096) throw Error();
+        audit("ask");
+        const approved = await deps.confirmSend(
+          `Send this exact Telegram message?\nAccount: ${me.id}\nRecipient: ${target.peer}\nText: ${JSON.stringify(body)}`,
+        );
+        if (!approved || !valid() || acl.policy(target.peer).send !== "ask") {
+          audit("denied");
+          return textResult("Not sent. Approval declined, expired, or unavailable.");
+        }
+        audit("approved");
+        const sent = await sendPlain(telegram, target, body);
+        return textResult(`Sent [#${sent.id}]`);
+      }
       acl.request(target.peer, body);
       audit("ask");
       return textResult(

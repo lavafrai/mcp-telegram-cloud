@@ -82,12 +82,12 @@ function fixture() {
     sessions,
     downloads,
   } as unknown as ToolDeps;
-  const call = async (name: string, args: Record<string, unknown> = {}) => {
+  const call = async (name: string, args: Record<string, unknown> = {}, extra: Partial<ToolDeps> = {}) => {
     const t = TOOLS.find((x) => x.name === `telegram-${name}`);
     assert.ok(t);
     const tool = protectedTool(t);
     assert.ok(tool);
-    return tool.handler(args, deps);
+    return tool.handler(args, { ...deps, ...extra });
   };
   const deny = () => acl.save({ peer: "2", read: "deny", send: "allow", signature: "" });
   return { acl, db, sent, call, deny, client, sessions, downloads, telegram };
@@ -123,6 +123,34 @@ it("treats a zero dialog offset as no date filter", async () => {
   const page = await call("list-chats", { limit: 1, offsetDate: 0 });
   assert.equal(page.isError, undefined);
   assert.match(JSON.stringify(page), /peer.*2/);
+});
+it("sends an elicitation-approved body once and rejects stale or declined approvals", async () => {
+  const { acl, call, sent } = fixture();
+  const args = { chatId: "3", text: "hello" };
+  await call("send-message", args, {
+    confirmSend: async (message) => {
+      assert.match(message, /Recipient: 3/);
+      assert.match(message, /hello/);
+      return true;
+    },
+  });
+  await call("send-message", args, { confirmSend: async () => false });
+  let cancelled = false;
+  await call("send-message", args, {
+    cancelled: () => cancelled,
+    confirmSend: async () => {
+      cancelled = true;
+      return true;
+    },
+  });
+  await call("send-message", args, {
+    confirmSend: async () => {
+      acl.save({ peer: "3", read: "deny", send: "deny", signature: "" });
+      return true;
+    },
+  });
+  assert.deepEqual(sent, ["hello"]);
+  assert.equal(acl.pending().length, 0);
 });
 it("isolates accounts, enforces read veto, and invalidates pending requests", () => {
   const { acl, db, deny } = fixture();

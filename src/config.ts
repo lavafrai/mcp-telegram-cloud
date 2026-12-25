@@ -130,6 +130,7 @@ export const issuerUrl = (name: string, value: string): string => {
 
 export const config = {
   protectedMode: process.env.CHAT_ACL !== "0",
+  inChatApproval: process.env.CHAT_ACL_IN_CHAT_APPROVAL === "1",
   /** Public origin (scheme + host, no trailing slash) — used in OAuth metadata
    * and absolute URLs in the landing/OAuth pages. */
   issuer: issuerUrl("ISSUER", required("ISSUER", process.env.ISSUER)),
