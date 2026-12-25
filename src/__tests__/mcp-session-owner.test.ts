@@ -54,6 +54,7 @@ describe("MCP session ownership", () => {
         close: async () => {},
       },
       Date.now(),
+      "client-a",
     );
     const req = () =>
       new Request("https://example.invalid/mcp", {
@@ -61,10 +62,40 @@ describe("MCP session ownership", () => {
         headers: { "mcp-session-id": "alice-session" },
         body: "{}",
       });
-    const stranger = await handleMcpRequest({} as never, {} as never, {} as never, {} as never, "bob", "test", req());
+    const stranger = await handleMcpRequest(
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      "bob",
+      "test",
+      req(),
+      "client-a",
+    );
     assert.equal(stranger.status, 403);
     assert.equal(reached, 0);
-    const owner = await handleMcpRequest({} as never, {} as never, {} as never, {} as never, "alice", "test", req());
+    const otherClient = await handleMcpRequest(
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      "alice",
+      "test",
+      req(),
+      "client-b",
+    );
+    assert.equal(otherClient.status, 403);
+    assert.equal(reached, 0);
+    const owner = await handleMcpRequest(
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      "alice",
+      "test",
+      req(),
+      "client-a",
+    );
     assert.equal(owner.status, 200);
     assert.equal(await owner.text(), "owner response");
     assert.equal(reached, 1);

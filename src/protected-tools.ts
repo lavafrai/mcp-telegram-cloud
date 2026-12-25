@@ -297,7 +297,10 @@ async function enforce(
         );
         if (!approved || !valid() || acl.policy(target.peer).send !== "ask") {
           audit("denied");
-          return textResult("Not sent. Approval declined, expired, or unavailable.");
+          return {
+            ...textResult("Not sent. Approval declined, expired, or unavailable. Do not retry."),
+            isError: true,
+          };
         }
         audit("approved");
         const sent = await sendPlain(telegram, target, body);

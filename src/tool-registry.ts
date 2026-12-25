@@ -349,6 +349,8 @@ export interface RegisterAllOptions {
   userId?: string;
   /** MCP client name ("Claude", "ChatGPT", …), logged on tool.duration / tool.error. */
   clientName?: string;
+  /** OAuth client ID from the validated bearer token. */
+  clientId?: string;
   /** Phase X: piped through to {@link ToolDeps.uploads}. */
   uploads?: UploadStore;
   downloads?: DownloadStore;
@@ -658,6 +660,8 @@ export function registerAllTools(server: McpServer, tools: readonly ToolDefiniti
             const confirmSend =
               tool.name === "telegram-send-message" &&
               appConfig.inChatApproval &&
+              opts.clientId &&
+              appConfig.inChatApprovalClients.has(opts.clientId) &&
               requestId !== undefined &&
               server.server.getClientCapabilities()?.elicitation?.form
                 ? async (message: string) => {

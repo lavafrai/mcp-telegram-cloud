@@ -7,6 +7,10 @@ process.env.TELEGRAM_API_HASH ??= "test";
 import { Database } from "bun:sqlite";
 import assert from "node:assert/strict";
 import { it } from "node:test";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { ElicitRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { Hono } from "hono";
 import { Api } from "teleproto";
 import { contentSecurityPolicy, securityHeaders } from "../middleware/security-headers.js";
@@ -15,6 +19,7 @@ import type { ToolDeps } from "../tool-registry.js";
 
 const { ChatAcl, migrateAcl, defaultSignature } = await import("../chat-acl.js");
 const { protectedTool } = await import("../protected-tools.js");
+const { registerAllTools } = await import("../tool-registry.js");
 const { TOOLS } = await import("../tools.js");
 const { DownloadStore } = await import("../download-store.js");
 const { createMyRoutes } = await import("../routes/my.js");
@@ -151,6 +156,84 @@ it("sends an elicitation-approved body once and rejects stale or declined approv
   });
   assert.deepEqual(sent, ["hello"]);
   assert.equal(acl.pending().length, 0);
+});
+
+it("negotiates approval with the MCP client and fails closed on unsuccessful prompts", async () => {
+  const prior = {
+    inChatApproval: config.inChatApproval,
+    inChatApprovalClients: config.inChatApprovalClients,
+    toolTimeoutMs: config.toolTimeoutMs,
+  };
+  const send = TOOLS.find((t) => t.name === "telegram-send-message");
+  assert.ok(send);
+  const tool = protectedTool(send);
+  async function run(mode: string) {
+    const { acl, sent, telegram, sessions } = fixture();
+    config.inChatApproval = mode !== "disabled";
+    config.inChatApprovalClients = new Set(mode === "empty" ? [] : ["trusted"]);
+    config.toolTimeoutMs = mode === "timeout" ? 2000 : 10000;
+    const server = new McpServer({ name: "test", version: "1" });
+    assert.ok(tool);
+    registerAllTools(server, [tool], {
+      userId: "owner",
+      clientId: mode === "unlisted" ? "other" : "trusted",
+      clientName: "trusted",
+      getTelegram: () => telegram as never,
+      sessions: sessions as never,
+      requireConnection: async () => null,
+      baseUrl: config.issuer,
+    });
+    const form = mode !== "unsupported";
+    const client = new Client(
+      { name: "trusted", version: "1" },
+      { capabilities: form ? { elicitation: { form: {} } } : {} },
+    );
+    let prompts = 0;
+    let prompt = "";
+    if (form)
+      client.setRequestHandler(ElicitRequestSchema, async (req) => {
+        prompts++;
+        prompt = req.params.message;
+        if (mode === "timeout") return new Promise<never>(() => {});
+        if (mode === "error") throw Error("unavailable");
+        if (mode === "decline" || mode === "cancel") return { action: mode as "decline" | "cancel" };
+        return { action: "accept" as const, content: { confirm: mode !== "unchecked" } };
+      });
+    const [c, s] = InMemoryTransport.createLinkedPair();
+    try {
+      await Promise.all([server.connect(s), client.connect(c)]);
+      const result = await client.callTool({
+        name: "telegram-send-message",
+        arguments: { chatId: "3", text: "hello" },
+      });
+      const browser = ["disabled", "empty", "unlisted", "unsupported"].includes(mode);
+      assert.equal(prompts, browser ? 0 : 1, mode + JSON.stringify(result));
+      if (!browser) assert.match(prompt, /Account: 111\nRecipient: 3\nText: "hello"/);
+      assert.deepEqual(sent, mode === "accept" ? ["hello"] : [], mode);
+      assert.equal(acl.pending().length, browser ? 1 : 0, mode);
+      assert.equal(result.isError === true, !browser && mode !== "accept", mode);
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  }
+  try {
+    for (const mode of [
+      "disabled",
+      "empty",
+      "unlisted",
+      "unsupported",
+      "accept",
+      "unchecked",
+      "decline",
+      "cancel",
+      "error",
+      "timeout",
+    ])
+      await run(mode);
+  } finally {
+    Object.assign(config, prior);
+  }
 });
 it("isolates accounts, enforces read veto, and invalidates pending requests", () => {
   const { acl, db, deny } = fixture();

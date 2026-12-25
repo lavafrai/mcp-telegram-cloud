@@ -29,12 +29,16 @@ need a rule for its new ID. Choose Inherit twice to remove a rule.
   reject. The server sends directly on approval. Browser approval requires a web session. Do not
   repeat the tool call. A timeout after dispatch has an unknown outcome.
   Optional `CHAT_ACL_IN_CHAT_APPROVAL=1` enables MCP form elicitation when the
-  host advertises form support. The server presents the exact recipient and
+  host advertises form support and its OAuth client ID is listed in
+  `CHAT_ACL_IN_CHAT_APPROVAL_CLIENT_IDS` (comma-separated, exact matches).
+  An empty list or an unlisted client keeps browser approval. Use only
+  registrations with trusted, controlled redirect URIs. Never trust a client
+  by its display name. Each MCP session is bound to its OAuth client and user. The server presents the exact recipient and
   message, sends only after explicit acceptance, and rechecks the account and
   ACL after the answer. Declines, errors and timeouts never send or fall back
   to a second approval. Hosts without form support retain browser approval.
   This option trusts the MCP client to report a genuine user confirmation;
-  an arbitrary client with an OAuth token could fabricate an elicitation
+  any holder of a listed client's bearer token could fabricate an elicitation
   response. Leave it disabled when browser-only authority is required.
 - **Allow** appends the configured signature on the server. Overlong messages
   fail instead of truncating the signature. Formatting, previews, replies,

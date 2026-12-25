@@ -995,7 +995,7 @@ export class OAuthProvider {
   }
 
   /** Validate Bearer token, return userId and clientName or null */
-  validateToken(token: string): { userId: string; clientName: string } | null {
+  validateToken(token: string): { clientId: string; userId: string; clientName: string } | null {
     // The OR branch below reads legacy plaintext rows. Without this check it also matched a
     // stored hash sent as the token, so a leaked database or backup worked as live tokens.
     if (isHashedToken(token)) return null;
@@ -1012,7 +1012,7 @@ export class OAuthProvider {
     }
 
     const client = this.getClient(row.client_id);
-    return { userId: row.user_id, clientName: client?.client_name ?? "" };
+    return { userId: row.user_id, clientId: row.client_id, clientName: client?.client_name ?? "" };
   }
 
   /**
