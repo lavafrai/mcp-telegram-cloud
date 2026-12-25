@@ -655,36 +655,36 @@ export function registerAllTools(server: McpServer, tools: readonly ToolDefiniti
             }
             const budget = toolBudgetMs(tool.name);
             const expires = budget > 0 ? Date.now() + budget : Infinity;
-            const result = await withDeadline(`tool:${tool.name}`, budget, () => {
-              const confirmSend =
-                tool.name === "telegram-send-message" &&
-                appConfig.inChatApproval &&
-                requestId !== undefined &&
-                server.server.getClientCapabilities()?.elicitation?.form
-                  ? async (message: string) => {
-                      const timeout = Math.min(120000, expires - Date.now() - 1500);
-                      if (timeout <= 0 || signal?.aborted) return false;
-                      try {
-                        const reply = await server.server.elicitInput(
-                          {
-                            mode: "form",
-                            message,
-                            requestedSchema: {
-                              type: "object",
-                              properties: {
-                                confirm: { type: "boolean", title: "Send this exact message", default: false },
-                              },
-                              required: ["confirm"],
+            const confirmSend =
+              tool.name === "telegram-send-message" &&
+              appConfig.inChatApproval &&
+              requestId !== undefined &&
+              server.server.getClientCapabilities()?.elicitation?.form
+                ? async (message: string) => {
+                    const timeout = Math.min(120000, expires - Date.now() - 1500);
+                    if (timeout <= 0 || signal?.aborted) return false;
+                    try {
+                      const reply = await server.server.elicitInput(
+                        {
+                          mode: "form",
+                          message,
+                          requestedSchema: {
+                            type: "object",
+                            properties: {
+                              confirm: { type: "boolean", title: "Send this exact message", default: false },
                             },
+                            required: ["confirm"],
                           },
-                          { relatedRequestId: requestId, timeout, ...(signal !== undefined && { signal }) },
-                        );
-                        return reply.action === "accept" && reply.content?.confirm === true;
-                      } catch {
-                        return false;
-                      }
+                        },
+                        { relatedRequestId: requestId, timeout, ...(signal !== undefined && { signal }) },
+                      );
+                      return reply.action === "accept" && reply.content?.confirm === true;
+                    } catch {
+                      return false;
                     }
-                  : undefined;
+                  }
+                : undefined;
+            const result = await withDeadline(`tool:${tool.name}`, budget, () => {
               const work = tool.handler(args, {
                 ...deps,
                 expired: () => Date.now() >= expires,
