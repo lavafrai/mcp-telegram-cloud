@@ -155,7 +155,10 @@ async function listing(
   async function* scan(): AsyncGenerator<object | null> {
     if (!client) throw Error();
     if (kind === "dialogs") {
-      for await (const d of client.iterDialogs({ offsetDate: a.offsetDate, limit: undefined })) {
+      for await (const d of client.iterDialogs({
+        offsetDate: a.offsetDate === 0 ? undefined : a.offsetDate,
+        limit: undefined,
+      })) {
         if (!d.entity) {
           yield null;
           continue;

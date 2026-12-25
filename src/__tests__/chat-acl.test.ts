@@ -33,7 +33,7 @@ function fixture() {
       sent.push(opts.message);
       return { id: 1 };
     },
-    iterDialogs: () =>
+    iterDialogs: (_options?: { offsetDate?: number }) =>
       [2, 3, 4].map((id) => ({ entity: user(id), name: id === 2 ? "SECRET" : "name", unreadCount: 2, isUser: true })),
     iterMessages: () => [msg(2, "SECRET"), msg(3, "visible"), msg(4, "last")],
     getMessages: async () => {
@@ -112,6 +112,17 @@ it("pins the reviewed catalog and blocks every other tool", () => {
       "view-media",
     ],
   );
+});
+it("treats a zero dialog offset as no date filter", async () => {
+  const { call, client } = fixture();
+  const original = client.iterDialogs;
+  client.iterDialogs = (options) => {
+    assert.equal(options?.offsetDate, undefined);
+    return original(options);
+  };
+  const page = await call("list-chats", { limit: 1, offsetDate: 0 });
+  assert.equal(page.isError, undefined);
+  assert.match(JSON.stringify(page), /peer.*2/);
 });
 it("isolates accounts, enforces read veto, and invalidates pending requests", () => {
   const { acl, db, deny } = fixture();
