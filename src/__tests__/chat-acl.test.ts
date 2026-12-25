@@ -16,6 +16,7 @@ import { Api } from "teleproto";
 import { contentSecurityPolicy, securityHeaders } from "../middleware/security-headers.js";
 import type { MyRoutesDeps } from "../routes/my.js";
 import type { ToolDeps } from "../tool-registry.js";
+import { UploadStore } from "../upload-store.js";
 
 const { ChatAcl, migrateAcl, defaultSignature } = await import("../chat-acl.js");
 const { protectedTool } = await import("../protected-tools.js");
@@ -32,11 +33,22 @@ function fixture() {
   migrateAcl(db);
   const acl = new ChatAcl(db, "owner", "111", "attachment");
   const sent: string[] = [];
+  const edited: string[] = [];
+  const attachments: Api.messages.SendMedia[] = [];
+  const uploads = new UploadStore(600000);
   const client = {
+    invoke: async (request: Api.messages.SendMedia) => {
+      attachments.push(request);
+    },
     sendMessage: async (_: unknown, opts: { message: string; formattingEntities: unknown[] }) => {
       assert.deepEqual(opts.formattingEntities, []);
       sent.push(opts.message);
       return { id: 1 };
+    },
+    editMessage: async (_: unknown, opts: { message: number; text: string; formattingEntities: unknown[] }) => {
+      assert.deepEqual(opts.formattingEntities, []);
+      edited.push(opts.text);
+      return { id: opts.message };
     },
     iterDialogs: (_options?: { offsetDate?: number }) =>
       [2, 3, 4].map((id) => ({ entity: user(id), name: id === 2 ? "SECRET" : "name", unreadCount: 2, isUser: true })),
@@ -86,6 +98,7 @@ function fixture() {
     telegram,
     sessions,
     downloads,
+    uploads,
   } as unknown as ToolDeps;
   const call = async (name: string, args: Record<string, unknown> = {}, extra: Partial<ToolDeps> = {}) => {
     const t = TOOLS.find((x) => x.name === `telegram-${name}`);
@@ -95,7 +108,7 @@ function fixture() {
     return tool.handler(args, { ...deps, ...extra });
   };
   const deny = () => acl.save({ peer: "2", read: "deny", send: "allow", signature: "" });
-  return { acl, db, sent, call, deny, client, sessions, downloads, telegram };
+  return { acl, db, sent, edited, call, deny, client, sessions, downloads, telegram, uploads, attachments };
 }
 it("pins the reviewed catalog and blocks every other tool", () => {
   assert.deepEqual(
@@ -106,13 +119,16 @@ it("pins the reviewed catalog and blocks every other tool", () => {
       "accounts-current",
       "accounts-list",
       "accounts-switch",
+      "create-upload-link",
       "download-media",
+      "edit-message",
       "get-unread",
       "list-chats",
       "read-messages",
       "search-chats",
       "search-global",
       "search-messages",
+      "send-file",
       "send-message",
       "view-media",
     ],
@@ -129,6 +145,70 @@ it("treats a zero dialog offset as no date filter", async () => {
   assert.equal(page.isError, undefined);
   assert.match(JSON.stringify(page), /peer.*2/);
 });
+it("uses independent edit permissions and rejects incoming or stale edits", async () => {
+  const { acl, call, client, edited } = fixture();
+  const original = msg(3, "original");
+  original.out = true;
+  client.getMessages = async () => [original];
+  const args = { chatId: "3", messageId: 1, text: "replacement" };
+  assert.equal(acl.policy("3").edit, "deny");
+  assert.equal((await call("edit-message", args)).isError, true);
+  acl.save({ peer: "3", read: "allow", send: "deny", edit: "allow", signature: "" });
+  assert.equal((await call("edit-message", args)).isError, undefined);
+  assert.deepEqual(edited, [`replacement\n\n${defaultSignature}`]);
+  original.out = false;
+  assert.equal((await call("edit-message", args)).isError, true);
+  original.out = true;
+  acl.save({ peer: "3", read: "allow", send: "deny", edit: "ask", signature: "" });
+  await call("edit-message", args);
+  assert.equal(acl.pending()[0]?.edit?.original, "original");
+  assert.equal(acl.take(acl.pending()[0].id).edit?.messageId, 1);
+  assert.equal(edited.length, 1);
+});
+it("enforces Send ACL and consumes only the exact approved attachment", async () => {
+  const { acl, call, uploads, attachments, telegram } = fixture();
+  const file = {
+    kind: "uploaded-file" as const,
+    size: 12,
+    fileName: "photo.jpg",
+    mimeType: "image/jpeg",
+    inputFile: new Api.InputFile({ id: returnBigInt(1), parts: 1, name: "photo.jpg", md5Checksum: "" }),
+  };
+  const upload = (accountId = 0) =>
+    uploads.put("owner", { accountId, canUse: () => true }, file, "image/jpeg", "photo.jpg").id;
+  const uploadId = upload();
+  const args = { chatId: "3", uploadId, caption: "caption", photo: true };
+  await call("send-file", args);
+  assert.equal(attachments.length, 0);
+  assert.equal(acl.pending()[0]?.media?.uploadId, uploadId);
+  assert.equal(acl.pending()[0]?.media?.name, "photo.jpg");
+  const pending = acl.take(acl.pending()[0].id);
+  const { sendAttachment, resolveTarget } = await import("../protected-tools.js");
+  assert.ok(pending.media);
+  const target = await resolveTarget(telegram as unknown as ToolDeps["telegram"], "3");
+  await sendAttachment(
+    telegram as unknown as ToolDeps["telegram"],
+    target,
+    uploads,
+    "owner",
+    0,
+    pending.media,
+    pending.text,
+    () => true,
+  );
+  assert.ok(attachments[0].media instanceof Api.InputMediaUploadedPhoto);
+  assert.equal(attachments[0].message, "caption");
+  assert.equal(uploads.resolve("owner", uploadId), null);
+  acl.save({ peer: "3", read: "allow", send: "allow", signature: "" });
+  assert.equal((await call("send-file", args)).isError, true);
+  assert.equal((await call("send-file", { ...args, uploadId: upload(1) })).isError, true);
+  assert.equal((await call("send-file", { ...args, uploadId: upload(), photo: false })).isError, undefined);
+  assert.equal(attachments[1].message, `caption\n\n${defaultSignature}`);
+  assert.ok(attachments[1].media instanceof Api.InputMediaUploadedDocument);
+  acl.save({ peer: "3", read: "deny", send: "allow", signature: "" });
+  assert.equal((await call("send-file", { ...args, uploadId: upload() })).isError, true);
+});
+
 it("sends an elicitation-approved body once and rejects stale or declined approvals", async () => {
   const { acl, call, sent } = fixture();
   const args = { chatId: "3", text: "hello" };
@@ -331,6 +411,39 @@ it("requires browser authority, correct origin and a single-use exact pending me
   assert.equal((await post(config.issuer)).status, 303);
   assert.equal((await post(config.issuer)).status, 409);
   assert.deepEqual(sent, ["<script>alert(1)</script>"]);
+});
+
+it("browser edit approval applies the frozen replacement and rejects an intervening edit", async () => {
+  const { acl, call, client, sessions, edited } = fixture();
+  const original = msg(3, "old");
+  original.out = true;
+  client.getMessages = async () => [original];
+  acl.save({ peer: "3", read: "allow", send: "deny", edit: "ask", signature: "" });
+  const sid = "a".repeat(64);
+  const app = createMyRoutes({
+    sessions,
+    oauth: { getBrowserSessionUser: (v: string) => (v === sid ? "owner" : null) },
+  } as unknown as MyRoutesDeps);
+  const queue = () => call("edit-message", { chatId: "3", messageId: 1, text: "new" });
+  const approve = () =>
+    app.request("/permissions", {
+      method: "POST",
+      headers: { origin: config.issuer, cookie: `tg_sid=${sid}` },
+      body: new URLSearchParams({
+        action: "approve",
+        request: acl.pending()[0].id,
+        revision: String(acl.revision()),
+        attachment: "attachment",
+        text: "tampered",
+      }),
+    });
+  await queue();
+  original.message = "changed";
+  assert.equal((await approve()).status, 409);
+  assert.deepEqual(edited, []);
+  await queue();
+  assert.equal((await approve()).status, 303);
+  assert.deepEqual(edited, ["new"]);
 });
 
 it("supports a global allowlist and rejects blank signatures and stale approvals", () => {
