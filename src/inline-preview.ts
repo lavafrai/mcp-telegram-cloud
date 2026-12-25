@@ -36,10 +36,11 @@ export interface MessageMedia {
 export async function openMessageMedia(
   chatId: string,
   messageId: number,
-  { telegram, userId, sessions, sourceAccountId, sourceAttachmentId }: ToolDeps,
+  { telegram, userId, sessions, sourceAccountId, sourceAttachmentId, mediaAllowed }: ToolDeps,
 ): Promise<MessageMedia> {
   if (!userId || !sessions) throw new MediaError("SERVER_MISCONFIGURED", "Media is unavailable on this server.");
-  const { accountId, canRead } = accountBinding(sessions, userId, sourceAccountId, sourceAttachmentId);
+  const { accountId, canRead: attached } = accountBinding(sessions, userId, sourceAccountId, sourceAttachmentId);
+  const canRead = () => attached() && (!mediaAllowed || mediaAllowed());
   requireMediaCore(telegram);
   const queued = <T>(run: (telegram: TelegramService, signal: AbortSignal) => Promise<T>) =>
     previewQueue.runWithDeadline(

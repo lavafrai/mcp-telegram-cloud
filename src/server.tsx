@@ -77,6 +77,14 @@ const uploads = new UploadStore(config.uploadTtlSeconds * 1000);
 setInterval(() => runDetached(() => oauth.cleanup({ reviewOpen: sessions.hasLiveReviewToken() })), 3600_000);
 // Fixed expiry is checked on every read; this timer reclaims idle download tickets.
 setInterval(() => downloads.purgeExpired(), 60_000);
+// Expiry is enforced atomically at approval time, even if cleanup is delayed.
+setInterval(() => {
+  try {
+    sessions.getDb().run("DELETE FROM chat_pending WHERE expires<=?", [Date.now()]);
+  } catch {
+    logger.warn("Approval cleanup deferred", { component: "tools", event: "acl.cleanup_failed" });
+  }
+}, 60_000);
 
 // Periodic purge of old usage_log rows (retention policy).
 // `runDetached` clears the AsyncLocalStorage span context so logger calls

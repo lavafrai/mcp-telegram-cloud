@@ -87,6 +87,8 @@ export interface ToolAnnotations {
 }
 
 export interface ToolDeps {
+  readonly expired?: () => boolean;
+  readonly mediaAllowed?: () => boolean;
   readonly telegram: TelegramService;
   /** Owner of the active MCP session. Set by mcp-handler.ts; absent in unit-test fixtures
    * that exercise tools not requiring user identity. Phase X upload tools require it. */
@@ -640,8 +642,10 @@ export function registerAllTools(server: McpServer, tools: readonly ToolDefiniti
                 isError: true,
               };
             }
-            const result = await withDeadline(`tool:${tool.name}`, toolBudgetMs(tool.name), () => {
-              const work = tool.handler(args, deps);
+            const budget = toolBudgetMs(tool.name);
+            const expires = budget > 0 ? Date.now() + budget : Infinity;
+            const result = await withDeadline(`tool:${tool.name}`, budget, () => {
+              const work = tool.handler(args, { ...deps, expired: () => Date.now() >= expires });
               // The deadline only stops us waiting; the fetch keeps running and keeps the
               // heap busy, so the slot is freed when the work itself settles.
               slot?.holdUntil(work);

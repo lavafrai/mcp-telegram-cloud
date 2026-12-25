@@ -1,6 +1,7 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { TelegramService } from "@overpod/mcp-telegram/service";
 import type { DownloadStore } from "./download-store.js";
+import { protectedTool } from "./protected-tools.js";
 import type { SessionManager } from "./session-manager.js";
 import { type ArgAliases, buildArgAliases } from "./tool-call-interceptor.js";
 import {
@@ -59,6 +60,7 @@ export const ARG_ALIASES: ArgAliases = buildArgAliases(TOOLS);
  * entries to a domain file under `src/tools/` rather than as new function calls here.
  */
 export interface RegisterAllowedToolsExtras {
+  protectedMode?: boolean;
   /** Phase X: owner of this MCP session, used by upload-backed tools to scope upload IDs. */
   userId?: string;
   /** Phase X: per-user upload store. Required for the 6 FS-bound tools to function. */
@@ -88,7 +90,7 @@ export function registerAllAllowedTools(
   recordDestructive?: DestructiveRecord,
   extras?: RegisterAllowedToolsExtras,
 ): void {
-  registerAllTools(server, TOOLS, {
+  registerAllTools(server, extras?.protectedMode !== false ? TOOLS.flatMap((t) => protectedTool(t) ?? []) : TOOLS, {
     getTelegram,
     requireConnection,
     onSessionRevoked,

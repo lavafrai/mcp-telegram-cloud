@@ -12,6 +12,73 @@ or draft a reply. Connect your personal account by QR code without creating a bo
 For your own deployment, [self-host this multi-user server](#quick-start-self-hosted)
 or [run the single-user CLI locally](https://github.com/mcp-telegram/mcp-telegram#quick-start).
 
+## Protected self-hosting in this fork
+
+**Breaking change.** The server enables chat permissions by default. Open
+`/my/settings` → **Chat permissions** in the browser. Choose the sending
+account, then select a dialog (up to 100 recent dialogs) or enter its marked
+Telegram ID. Users have positive IDs, groups negative IDs and channels and
+supergroups use `-100…`. Check the ID before saving. A migrated group may
+need a rule for its new ID. Choose Inherit twice to remove a rule.
+
+- Defaults are read **allow**, send **ask**. Denying read always blocks sending.
+  For an allowlist set both defaults to deny and grant individual exceptions.
+  An account switch selects that account's rules. Configure every linked account.
+- **Ask** queues the exact plain text for five minutes. Open the returned
+  browser link, check the account, recipient ID and text, then send once or
+  reject. The server sends directly on approval. MCP cannot approve. Do not
+  repeat the tool call. A timeout after dispatch has an unknown outcome.
+- **Allow** appends the configured signature on the server. Overlong messages
+  fail instead of truncating the signature. Formatting, previews, replies,
+  quotes, scheduled sends and editing are unavailable. Client prompts depend
+  on the host. The server retains the original write annotations and OAuth
+  checks. See [MCP tools](https://modelcontextprotocol.io/specification/2025-11-25/server/tools),
+  [OpenAI MCP server guidance](https://developers.openai.com/plugins/build/mcp-server)
+  and [Codex configuration](https://developers.openai.com/codex/config-reference).
+- Rules in SQLite follow the owner and numeric Telegram identity across
+  reconnects. Approvals and downloads also require the original attachment.
+  Saving any rule cancels pending requests and invalidates outstanding media
+  tickets for that account immediately, including one-time links. Configure
+  `SESSION_ENCRYPTION_KEY` before use. Without it pending bodies and sessions
+  are stored in plaintext. Expired requests are purged every minute.
+  Audit events `acl.decision` and `acl.browser` use the existing server logger
+  without message bodies or chat names. DestructiveGuard keeps its own audit.
+
+### Protected catalog
+
+All names below have the `telegram-` prefix. Only 12 of the 188 cloud
+definitions are registered. New definitions are excluded by default.
+
+| Tools | Behavior |
+| --- | --- |
+| accounts-list, accounts-current, accounts-switch | Existing owner-bound account controls |
+| list-chats, search-chats, get-unread | Dialog metadata only, without message previews |
+| read-messages, search-messages, search-global | Filtered original messages with peer, ID, date and text |
+| view-media, download-media | Verified message owner and source, photos and documents only |
+| send-message | Plain text to one resolved peer |
+
+Listings return JSON in MCP text. Pass `nextSkip` as `skip` with unchanged
+filters. Hidden rows never count toward the page. Pages rescan live data, so
+changes can cause duplicates or omissions. Deep searches may time out.
+The cloud layer uses the connected TelegramService client's iterators to
+check peer and author before formatting. It conservatively skips forwards,
+cross-peer replies, quotes, links and mentions even in allowed dialogs.
+Manually copied text, names and media in allowed chats cannot reliably be
+attributed to their original source. Revocation cannot recall data already
+delivered to a client or cancel a Telegram request already dispatched.
+
+Native forwarding is disabled for all source/destination combinations because
+it cannot carry the mandatory signature. Other excluded paths include folders,
+topics, comments, updates, drafts, scheduled messages, member and profile
+lookups, message links, exports, upload-based sends and destructive actions.
+The destructive toggle does not expand the protected catalog.
+
+Set `CHAT_ACL=0` and restart **only** to restore the unrestricted legacy
+catalog described below. That bypasses all chat policies, signatures and
+server-side approvals. Deploy the same mode on all instances and retire old
+instances before relying on enforcement. Individual policy changes require
+neither restart nor MCP reauthorization.
+
 ## What it does
 
 - Exposes a Telegram account to an MCP-aware client (Claude.ai, ChatGPT

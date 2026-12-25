@@ -98,6 +98,12 @@ describe("Wave 2.7 Stars-write — 3 write tools (opt-in via MCP_TELEGRAM_ENABLE
         server,
         () => ({}) as TelegramService,
         async () => null,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        { protectedMode: false },
       );
       const registered = (server as unknown as { _registeredTools?: Record<string, unknown> })._registeredTools ?? {};
       for (const name of STARS_WRITE_TOOLS) {
@@ -118,6 +124,12 @@ describe("Wave 2.7 Stars-write — 3 write tools (opt-in via MCP_TELEGRAM_ENABLE
         server,
         () => ({}) as TelegramService,
         async () => null,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        { protectedMode: false },
       );
       const registered = (server as unknown as { _registeredTools?: Record<string, unknown> })._registeredTools ?? {};
       for (const name of STARS_WRITE_TOOLS) {

@@ -1,0 +1,230 @@
+import { returnBigInt } from "teleproto/Helpers.js";
+
+process.env.ISSUER ??= "https://test.example.com";
+process.env.TELEGRAM_API_ID ??= "1";
+process.env.TELEGRAM_API_HASH ??= "test";
+
+import { Database } from "bun:sqlite";
+import assert from "node:assert/strict";
+import { it } from "node:test";
+import { Api } from "teleproto";
+import type { MyRoutesDeps } from "../routes/my.js";
+import type { ToolDeps } from "../tool-registry.js";
+
+const { ChatAcl, migrateAcl, defaultSignature } = await import("../chat-acl.js");
+const { protectedTool } = await import("../protected-tools.js");
+const { TOOLS } = await import("../tools.js");
+const { DownloadStore } = await import("../download-store.js");
+const { createMyRoutes } = await import("../routes/my.js");
+const { config } = await import("../config.js");
+const user = (id: number) => new Api.User({ id: returnBigInt(id), accessHash: returnBigInt(42), firstName: "name" });
+const msg = (id: number, text: string) =>
+  new Api.Message({ id: 1, date: 1, peerId: new Api.PeerUser({ userId: returnBigInt(id) }), message: text });
+function fixture() {
+  const db = new Database(":memory:");
+  migrateAcl(db);
+  const acl = new ChatAcl(db, "owner", "111", "attachment");
+  const sent: string[] = [];
+  const client = {
+    sendMessage: async (_: unknown, opts: { message: string; formattingEntities: unknown[] }) => {
+      assert.deepEqual(opts.formattingEntities, []);
+      sent.push(opts.message);
+      return { id: 1 };
+    },
+    iterDialogs: () =>
+      [2, 3, 4].map((id) => ({ entity: user(id), name: id === 2 ? "SECRET" : "name", unreadCount: 2, isUser: true })),
+    iterMessages: () => [msg(2, "SECRET"), msg(3, "visible"), msg(4, "last")],
+    getMessages: async () => {
+      const m = msg(3, "file");
+      m.media = new Api.MessageMediaDocument({});
+      return [m];
+    },
+  };
+  const telegram = {
+    getClient: () => client,
+    getMe: async () => ({ id: "111" }),
+    ensureConnected: async () => true,
+    resolveChat: async (ref: string) => user(ref === "@alias" ? 2 : Number(ref)),
+    openMedia: () => {},
+    uploadStream: () => {},
+    getMediaInfo: async () => ({
+      kind: "document",
+      fileId: "doc",
+      size: 42,
+      mimeType: "audio/ogg",
+      fileName: "test.ogg",
+    }),
+  };
+  const sessions = {
+    getDb: () => db,
+    getActiveAccountId: () => 0,
+    getAccountAttachmentId: () => "attachment",
+    getSession: () => telegram,
+    listAccounts: () => [{ accountId: 0, telegramUserId: "owner", addedAt: "now" }],
+    getSavedUserIds: () => ["owner"],
+    ensureAccountSession: async () => telegram,
+  };
+  const downloads = new DownloadStore();
+  const deps = {
+    userId: "owner",
+    baseUrl: config.issuer,
+    sourceAccountId: 0,
+    sourceAttachmentId: "attachment",
+    telegram,
+    sessions,
+    downloads,
+  } as unknown as ToolDeps;
+  const call = async (name: string, args: Record<string, unknown> = {}) => {
+    const t = TOOLS.find((x) => x.name === `telegram-${name}`);
+    assert.ok(t);
+    const tool = protectedTool(t);
+    assert.ok(tool);
+    return tool.handler(args, deps);
+  };
+  const deny = () => acl.save({ peer: "2", read: "deny", send: "allow", signature: "" });
+  return { acl, db, sent, call, deny, client, sessions, downloads, telegram };
+}
+it("pins the reviewed catalog and blocks every other tool", () => {
+  assert.deepEqual(
+    TOOLS.filter(protectedTool)
+      .map((t) => t.name.slice(9))
+      .sort(),
+    [
+      "accounts-current",
+      "accounts-list",
+      "accounts-switch",
+      "download-media",
+      "get-unread",
+      "list-chats",
+      "read-messages",
+      "search-chats",
+      "search-global",
+      "search-messages",
+      "send-message",
+      "view-media",
+    ],
+  );
+});
+it("isolates accounts, enforces read veto, and invalidates pending requests", () => {
+  const { acl, db, deny } = fixture();
+  assert.equal(acl.policy("2").send, "ask");
+  acl.request("2", "text");
+  const id = acl.pending()[0].id;
+  assert.throws(() => new ChatAcl(db, "owner", "111", "other").take(id));
+  deny();
+  assert.throws(() => acl.take(id));
+  assert.equal(acl.policy("2").send, "deny");
+  assert.equal(new ChatAcl(db, "owner", "222", "attachment").policy("2").read, true);
+  acl.save({ peer: "2", read: "inherit", send: "inherit", signature: "" });
+  assert.equal(acl.rules().length, 0);
+  assert.throws(() => acl.save({ peer: "@alias", read: "allow", send: "allow", signature: "" }));
+});
+it("checks canonical peers before calls and filters mixed pages before skip", async () => {
+  const { call, deny, client } = fixture();
+  deny();
+  for (const name of ["read-messages", "send-message", "download-media", "view-media", "search-messages"]) {
+    assert.equal((await call(name, { chatId: "@alias", text: "body", messageId: 1 })).isError, true);
+  }
+  for (const name of ["list-chats", "get-unread", "search-chats", "search-global"]) {
+    const r = await call(name, { limit: 1, skip: 1 });
+    assert.match(JSON.stringify(r), /peer.*4/);
+    assert.doesNotMatch(JSON.stringify(r), /SECRET/);
+  }
+  const forwarded = msg(3, "SECRET");
+  forwarded.fwdFrom = new Api.MessageFwdHeader({ date: 1 });
+  const authored = msg(3, "SECRET");
+  authored.fromId = new Api.PeerUser({ userId: returnBigInt(2) });
+  client.iterMessages = () => [forwarded, authored, msg(3, "visible")];
+  const page = JSON.stringify(await call("read-messages", { chatId: "3" }));
+  assert.match(page, /visible/);
+  assert.doesNotMatch(page, /SECRET/);
+});
+it("appends only the configured signature, respects length and account switches", async () => {
+  const { acl, call, sent, sessions, telegram } = fixture();
+  acl.save({ peer: "", read: "allow", send: "allow", signature: defaultSignature });
+  const send = () => call("send-message", { chatId: "3", text: "**hello**", signature: "fake" });
+  await send();
+  assert.equal((await call("send-message", { chatId: "3", text: "x".repeat(4096) })).isError, true);
+  telegram.resolveChat = async () => {
+    sessions.getActiveAccountId = () => 1;
+    return user(3);
+  };
+  assert.equal((await send()).isError, true);
+  assert.deepEqual(sent, [`**hello**\n\n${defaultSignature}`]);
+});
+it("revokes existing downloads and one-time URLs when a rule changes", async () => {
+  const { acl, call, downloads } = fixture();
+  const r = await call("download-media", { chatId: "3", messageId: 1, file: true });
+  assert.ok(r.structuredContent);
+  const { downloadId, oneTimeUrl } = r.structuredContent as { downloadId: string; oneTimeUrl: string };
+  const ticket = downloads.get("owner", downloadId);
+  assert.ok(ticket);
+  assert.ok(ticket.canRead());
+  acl.save({ peer: "3", read: "deny", send: "inherit", signature: "" });
+  assert.equal(ticket.canRead(), false);
+  assert.ok(!downloads.get("owner", downloadId));
+  assert.ok(!downloads.redeem(oneTimeUrl.split("/").pop() ?? ""));
+});
+it("requires browser authority, correct origin and a single-use exact pending message", async () => {
+  const { acl, call, sessions, sent } = fixture();
+  await call("send-message", { chatId: "3", text: "<script>alert(1)</script>" });
+  assert.deepEqual(sent, []);
+  const sid = "a".repeat(64);
+  const app = createMyRoutes({
+    sessions,
+    oauth: { getBrowserSessionUser: (v: string) => (v === sid ? "owner" : null) },
+  } as unknown as MyRoutesDeps);
+  const cookie = `tg_sid=${sid}`;
+  const page = await app.request("/permissions", { headers: { cookie } });
+  assert.equal(page.status, 200);
+  assert.match(await page.text(), /&lt;script&gt;/);
+  const body = new URLSearchParams({
+    action: "approve",
+    request: acl.pending()[0].id,
+    revision: "0",
+    attachment: "attachment",
+    text: "replaced",
+  });
+  const post = (origin: string, auth = true) =>
+    app.request("/permissions", {
+      method: "POST",
+      headers: { origin, ...(auth ? { cookie } : { authorization: "Bearer bogus" }) },
+      body,
+    });
+  assert.notEqual((await post(config.issuer, false)).status, 303);
+  assert.equal((await post("https://evil.invalid")).status, 403);
+  assert.equal((await post(config.issuer)).status, 303);
+  assert.equal((await post(config.issuer)).status, 409);
+  assert.deepEqual(sent, ["<script>alert(1)</script>"]);
+});
+
+it("supports a global allowlist and rejects blank signatures and stale approvals", () => {
+  const { acl, db } = fixture();
+  assert.throws(() => acl.save({ peer: "", read: "allow", send: "allow", signature: "\u200b" }));
+  acl.save({ peer: "", read: "deny", send: "ask", signature: "Assistant" });
+  acl.save({ peer: "3", read: "allow", send: "inherit", signature: "" });
+  assert.equal(acl.policy("3").send, "ask");
+  assert.equal(acl.policy("4").send, "deny");
+  acl.request("3", "approve me");
+  const request = acl.pending()[0];
+  db.run("UPDATE chat_pending SET expires=0");
+  assert.throws(() => acl.take(request.id));
+});
+it("withholds a result when access changes during retrieval or storage fails", async () => {
+  const { call, client, deny, db } = fixture();
+  client.iterMessages = () => {
+    deny();
+    return [msg(2, "SECRET")];
+  };
+  const result = await call("search-global", { query: "test" });
+  assert.equal(result.isError, true);
+  assert.doesNotMatch(JSON.stringify(result), /SECRET/);
+  db.close();
+  assert.equal((await call("send-message", { chatId: "3", text: "body" })).isError, true);
+});
+it("does not accept an unrelated private message by its account-wide media ID", async () => {
+  const { call } = fixture();
+  const r = await call("download-media", { chatId: "4", messageId: 1, file: true });
+  assert.equal(r.isError, true);
+  assert.ok(!r.structuredContent);
+});
