@@ -5,7 +5,7 @@ import { Api } from "teleproto";
 import { getInputPeer, getPeerId } from "teleproto/Utils.js";
 import { z } from "zod";
 import { isTelegramAuthError } from "./auth-errors.js";
-import { ChatAcl } from "./chat-acl.js";
+import { ChatAcl, type EditSnapshot } from "./chat-acl.js";
 import { logger, logUser } from "./logger.js";
 import { capMessageLimit } from "./message-limit.js";
 import type { ToolDefinition, ToolDeps } from "./tool-registry.js";
@@ -20,6 +20,7 @@ const catalog = new Map([
   ["telegram-search-messages", "history"],
   ["telegram-read-messages", "history"],
   ["telegram-send-message", "send"],
+  ["telegram-edit-message", "edit"],
   ["telegram-download-media", "media"],
   ["telegram-view-media", "media"],
   ["telegram-accounts-list", "account"],
@@ -37,13 +38,21 @@ export async function resolveTarget(service: TelegramService, ref: string) {
   };
 }
 type Target = Awaited<ReturnType<typeof resolveTarget>>;
-export function sendPlain(service: TelegramService, target: Target, body: string, signature?: string) {
-  const client = service.getClient();
-  if (!client || !body.trim() || /[\u202a-\u202e\u2066-\u2069]/u.test(body) || body.includes("\0"))
+function plainText(body: string, signature?: string) {
+  if (!body.trim() || /[\u202a-\u202e\u2066-\u2069]/u.test(body) || body.includes("\0"))
     throw Error("Invalid message");
   const message = signature === undefined ? body : `${body}\n\n${signature}`;
   if (message.length > 4096 || signature?.trim() === "") throw Error("Invalid signed message");
-  return client.sendMessage(target.input, { message, formattingEntities: [], linkPreview: false });
+  return message;
+}
+export function sendPlain(service: TelegramService, target: Target, body: string, signature?: string) {
+  const client = service.getClient();
+  if (!client) throw Error();
+  return client.sendMessage(target.input, {
+    message: plainText(body, signature),
+    formattingEntities: [],
+    linkPreview: false,
+  });
 }
 
 // The upstream flattened message DTO loses the peer provenance of forwarded
@@ -71,6 +80,53 @@ export function visible(acl: ChatAcl, m: Api.Message, expected?: string) {
       e instanceof Api.MessageEntityUrl,
   );
 }
+export async function inspectEditable(
+  service: TelegramService,
+  target: Target,
+  acl: ChatAcl,
+  meId: string,
+  messageId: number,
+): Promise<EditSnapshot> {
+  const client = service.getClient();
+  if (!client || !Number.isSafeInteger(messageId) || messageId <= 0) throw Error();
+  const [message] = await client.getMessages(target.input, { ids: [messageId] });
+  if (
+    !message ||
+    message.id !== messageId ||
+    !visible(acl, message, target.peer) ||
+    !message.out ||
+    (message.fromId ? getPeerId(message.fromId) !== meId : target.peer.startsWith("-")) ||
+    message.replyMarkup ||
+    (message.media && !(message.media instanceof Api.MessageMediaEmpty)) ||
+    typeof message.message !== "string"
+  )
+    throw Error("Message cannot be edited");
+  return { messageId, original: message.message, date: message.date, editDate: message.editDate ?? null };
+}
+
+export async function editPlain(
+  service: TelegramService,
+  target: Target,
+  acl: ChatAcl,
+  meId: string,
+  snapshot: EditSnapshot,
+  body: string,
+  valid: () => boolean,
+  signature?: string,
+) {
+  const text = plainText(body, signature);
+  const current = await inspectEditable(service, target, acl, meId, snapshot.messageId);
+  if (!valid() || JSON.stringify(current) !== JSON.stringify(snapshot)) throw Error("Message changed");
+  const client = service.getClient();
+  if (!client) throw Error();
+  return client.editMessage(target.input, {
+    message: snapshot.messageId,
+    text,
+    formattingEntities: [],
+    linkPreview: false,
+  });
+}
+
 type Args = {
   chatId?: string;
   messageId?: number;
@@ -220,7 +276,7 @@ export function protectedTool(tool: ToolDefinition): ToolDefinition | null {
     ...tool,
     // Protected downloads must authenticate the active account before getMe.
     skipConnectionFor: undefined,
-    strictInput: kind === "send",
+    strictInput: kind === "send" || kind === "edit",
     scanLimit: listingTool ? SCAN_LIMIT : undefined,
     ...(kind === "send"
       ? {
@@ -228,8 +284,17 @@ export function protectedTool(tool: ToolDefinition): ToolDefinition | null {
             "Send plain text. Automatic sends include the account signature. Pending requests require browser approval. Do not retry pending sends.",
           inputSchema: { chatId: z.string().min(1), text: z.string().min(1).max(4096) },
         }
-      : listingTool
+      : kind === "edit"
         ? {
+            description: "Edit your own existing plain-text message. Automatic edits include the account signature.",
+            inputSchema: {
+              chatId: z.string().min(1),
+              messageId: z.number().int().positive(),
+              text: z.string().min(1).max(4096),
+            },
+          }
+        : listingTool
+          ? {
             description: `${tool.description} Returns filtered JSON. If present, pass nextCursor as cursor with unchanged filters. Scans are bounded. Narrow the date range or chat for deeper searches.`,
             inputSchema: {
               ...tool.inputSchema,
@@ -268,7 +333,8 @@ async function enforce(
 ): Promise<CallToolResult> {
   const { telegram, sessions, userId, sourceAccountId: id, sourceAttachmentId: attachment } = deps;
   if (!userId || !sessions || id === undefined || !attachment) throw Error();
-  const acl = new ChatAcl(sessions.getDb(), userId, (await telegram.getMe()).id, attachment);
+  const me = await telegram.getMe();
+  const acl = new ChatAcl(sessions.getDb(), userId, me.id, attachment);
   const rev = acl.revision();
   const bound = () => sessions.getAccountAttachmentId(userId, id) === attachment && acl.revision() === rev;
   const valid = () =>
@@ -277,7 +343,7 @@ async function enforce(
     sessions.getSession(userId, id) === telegram &&
     !deps.expired?.();
   if (!valid()) throw Error();
-  const target = ["media", "send", "history"].includes(kind)
+  const target = ["media", "send", "edit", "history"].includes(kind)
     ? await resolveTarget(telegram, a.chatId ?? "")
     : undefined;
   if (!valid() || (target && !acl.policy(target.peer).read)) throw Error();
@@ -296,6 +362,33 @@ async function enforce(
     audit("automatic");
     const sent = await sendPlain(telegram, target, body, signature);
     return textResult(`Sent [#${sent.id}]`);
+  }
+  if (kind === "edit" && target) {
+    const { edit, signature } = acl.policy(target.peer);
+    if (edit === "deny" || !a.messageId) throw Error();
+    const body = sanitize(a.text ?? "");
+    plainText(body, edit === "allow" ? signature : undefined);
+    const snapshot = await inspectEditable(telegram, target, acl, me.id, a.messageId);
+    if (!valid() || acl.policy(target.peer).edit !== edit) throw Error();
+    if (edit === "ask") {
+      acl.request(target.peer, body, snapshot);
+      audit("ask");
+      return textResult(
+        `Not edited. Review within five minutes at ${deps.baseUrl}/my/permissions?account=${id}. Do not retry.`,
+      );
+    }
+    await editPlain(
+      telegram,
+      target,
+      acl,
+      me.id,
+      snapshot,
+      body,
+      () => valid() && acl.policy(target.peer).edit === "allow",
+      signature,
+    );
+    audit("automatic");
+    return textResult(`Edited [#${snapshot.messageId}]`);
   }
   if (kind === "media" && target) {
     const client = telegram.getClient();

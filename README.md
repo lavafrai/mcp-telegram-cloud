@@ -21,7 +21,7 @@ Telegram ID. Users have positive IDs, groups negative IDs and channels and
 supergroups use `-100…`. Check the ID before saving. A migrated group may
 need a rule for its new ID. Choose Inherit twice to remove a rule.
 
-- Defaults are read **allow**, send **ask**. Denying read always blocks sending.
+- Defaults are read **allow**, send **ask**, edit **deny**. Denying read always blocks sending and editing.
   For an allowlist set both defaults to deny and grant individual exceptions.
   An account switch selects that account's rules. Configure every linked account.
 - **Ask** queues the exact plain text for five minutes. Open the returned
@@ -30,7 +30,7 @@ need a rule for its new ID. Choose Inherit twice to remove a rule.
   repeat the tool call. A timeout after dispatch has an unknown outcome.
 - **Allow** appends the configured signature on the server. Overlong messages
   fail instead of truncating the signature. Formatting, previews, replies,
-  quotes, scheduled sends and editing are unavailable. Client prompts depend
+  quotes and scheduled sends are unavailable. Client prompts depend
   on the host. The server retains the original write annotations and OAuth
   checks. See [MCP tools](https://modelcontextprotocol.io/specification/2025-11-25/server/tools),
   [OpenAI MCP server guidance](https://developers.openai.com/plugins/build/mcp-server)
@@ -46,7 +46,7 @@ need a rule for its new ID. Choose Inherit twice to remove a rule.
 
 ### Protected catalog
 
-All names below have the `telegram-` prefix. Only 12 of the 188 cloud
+All names below have the `telegram-` prefix. Only 13 of the 188 cloud
 definitions are registered. New definitions are excluded by default.
 
 | Tools | Behavior |
@@ -56,6 +56,7 @@ definitions are registered. New definitions are excluded by default.
 | read-messages, search-messages, search-global | Filtered original messages with peer, ID, date and text |
 | view-media, download-media | Verified message owner and source, photos and documents only |
 | send-message | Plain text to one resolved peer |
+| edit-message | Edit your own original plain-text message, subject to independent edit policy |
 
 Protected sends accept only `chatId` and `text`. Unknown arguments including
 `topicId` and `replyTo` fail validation before queuing or sending.
@@ -83,6 +84,15 @@ it cannot carry the mandatory signature. Other excluded paths include folders,
 topics, comments, updates, drafts, scheduled messages, member and profile
 lookups, message links, exports, upload-based sends and destructive actions.
 The destructive toggle does not expand the protected catalog.
+
+Editing is independently controlled by Edit (Deny, Ask, Allow). Existing rules
+inherit account defaults, which deny edits until explicitly enabled. Ask shows
+both the original and new text in the browser, and rejects an edit if the
+message or policy changes before approval. Allow appends the configured
+signature to the replacement. Only original, own plain-text messages are
+eligible; media, forwarded content and other authors are excluded.
+The SQLite migration adds an edit column. Restore the pre-upgrade database
+backup before rolling back to a build that predates this schema.
 
 Set `CHAT_ACL=0` and restart **only** to restore the unrestricted legacy
 catalog described below. That bypasses all chat policies, signatures and

@@ -56,12 +56,12 @@ export const PermissionsPage: FC<{
   const pending = acl.pending();
   const modes = (name: string, selected: string, local: boolean) => (
     <label>
-      {name === "read" ? t("Read", "Чтение") : t("Send", "Отправка")}
+      {name === "read" ? t("Read", "Чтение") : name === "edit" ? t("Edit", "Редактирование") : t("Send", "Отправка")}
       <select name={name}>
         {Object.entries({
           ...(local ? { inherit: t("Inherit", "Наследовать") } : {}),
           allow: t("Allow", "Разрешить"),
-          ...(name === "send" ? { ask: t("Ask", "Спросить") } : {}),
+          ...(name !== "read" ? { ask: t("Ask", "Спросить") } : {}),
           deny: t("Deny", "Запретить"),
         }).map(([value, label]) => (
           <option value={value} selected={selected === value}>
@@ -88,7 +88,7 @@ export const PermissionsPage: FC<{
             <a href={`?account=${n}`}>{n === id ? `✓ ${me}` : t("Account ", "Аккаунт ") + n}</a>
           ))}
         </nav>
-        {notice === "sent" && <p role="status">{t("Sent.", "Отправлено.")}</p>}
+        {notice === "sent" && <p role="status">{t("Done.", "Выполнено.")}</p>}
         {notice === "saved" && <p role="status">{t("Saved.", "Сохранено.")}</p>}
         <h2>
           {t("Review within five minutes", "Подтвердите в течение пяти минут")} ({pending.length})
@@ -96,8 +96,16 @@ export const PermissionsPage: FC<{
         {pending.map((r) => (
           <section>
             <p>
-              {t("Send to", "Получатель")} <bdi>{names.get(r.peer)}</bdi> <code>{r.peer}</code>
+              {r.edit ? t("Edit in", "Редактировать в") : t("Send to", "Получатель")} <bdi>{names.get(r.peer)}</bdi>{" "}
+              <code>{r.peer}</code>
             </p>
+            {r.edit && (
+              <>
+                <p>{t("Original message", "Исходное сообщение")} #{r.edit.messageId}</p>
+                <pre dir="auto">{r.edit.original}</pre>
+                <p>{t("New text", "Новый текст")}</p>
+              </>
+            )}
             <pre dir="auto">{r.body}</pre>
             <form method="post">
               {hidden}
@@ -106,7 +114,7 @@ export const PermissionsPage: FC<{
                 {t("Reject", "Отклонить")}
               </button>
               <button type="submit" name="action" value="approve">
-                {t("Send once", "Отправить один раз")}
+                {r.edit ? t("Edit once", "Редактировать один раз") : t("Send once", "Отправить один раз")}
               </button>
             </form>
           </section>
@@ -114,8 +122,8 @@ export const PermissionsPage: FC<{
         <h2>{t("Account defaults", "По умолчанию для аккаунта")}</h2>
         <p>
           {t(
-            "Denying read blocks sending. Automatic sends always include the signature. Saving a rule cancels pending requests and download links.",
-            "Запрет чтения блокирует отправку. Автоматические сообщения всегда подписываются. Сохранение правила отменяет ожидающие запросы и ссылки на скачивание.",
+            "Denying read blocks sending and editing. Automatic sends and edits include the signature. Saving a rule cancels pending requests and download links.",
+            "Запрет чтения блокирует отправку и редактирование. Автоматические сообщения и правки подписываются. Сохранение правила отменяет ожидающие запросы и ссылки на скачивание.",
           )}
         </p>
         <form method="post">
@@ -123,6 +131,7 @@ export const PermissionsPage: FC<{
           <input type="hidden" name="action" value="defaults" />
           {modes("read", global?.read ?? "allow", false)}
           {modes("send", global?.send ?? "ask", false)}
+          {modes("edit", global?.edit === "inherit" ? "deny" : (global?.edit ?? "deny"), false)}
           <label>
             {t("Signature", "Подпись")}
             <input name="signature" maxlength={180} required value={global?.signature ?? defaultSignature} />
@@ -135,7 +144,7 @@ export const PermissionsPage: FC<{
             <option value={peer}>{name}</option>
           ))}
         </datalist>
-        {[...rules.filter((r) => r.peer), { peer: "", read: "inherit", send: "inherit" }].map((r) => (
+        {[...rules.filter((r) => r.peer), { peer: "", read: "inherit", send: "inherit", edit: "inherit" }].map((r) => (
           <form method="post">
             {hidden}
             <input type="hidden" name="action" value="rule" />
@@ -145,6 +154,7 @@ export const PermissionsPage: FC<{
             </label>
             {modes("read", r.read, true)}
             {modes("send", r.send, true)}
+            {modes("edit", r.edit, true)}
             {save}
           </form>
         ))}
