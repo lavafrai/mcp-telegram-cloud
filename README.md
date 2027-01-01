@@ -21,14 +21,14 @@ Telegram ID. Users have positive IDs, groups negative IDs and channels and
 supergroups use `-100…`. Check the ID before saving. A migrated group may
 need a rule for its new ID. Choose Inherit twice to remove a rule.
 
-- Defaults are read **allow**, send **ask**, edit **deny**. Denying read always blocks sending and editing.
+- Defaults are read **allow**, send **ask**, edit **deny**. Denying read always blocks sending, reacting and editing.
   For an allowlist set both defaults to deny and grant individual exceptions.
   An account switch selects that account's rules. Configure every linked account.
 - **Ask** queues the exact plain text for five minutes. Open the returned
   browser link, check the account, recipient ID and text, then send once or
   reject. The server sends directly on approval. Browser approval requires a web session. Do not
   repeat the tool call. A timeout after dispatch has an unknown outcome.
-  Optional `CHAT_ACL_IN_CHAT_APPROVAL=1` enables MCP form elicitation when the
+  Optional `CHAT_ACL_IN_CHAT_APPROVAL=1` enables MCP form elicitation for text and reactions when the
   host advertises form support and its OAuth client ID is listed in
   `CHAT_ACL_IN_CHAT_APPROVAL_CLIENT_IDS` (comma-separated, exact matches).
   An empty list or an unlisted client keeps browser approval. Use only
@@ -58,14 +58,16 @@ need a rule for its new ID. Choose Inherit twice to remove a rule.
 
 ### Protected catalog
 
-All names below have the `telegram-` prefix. Only 15 of the 188 cloud
+All names below have the `telegram-` prefix. Only 17 of the 188 cloud
 definitions are registered. New definitions are excluded by default.
 
 | Tools | Behavior |
 | --- | --- |
 | accounts-list, accounts-current, accounts-switch | Existing owner-bound account controls |
 | list-chats, search-chats, get-unread | Dialog metadata only, without message previews |
-| read-messages, search-messages, search-global | Filtered original messages with peer, ID, date and text |
+| read-messages, search-messages, search-global | Filtered original messages with peer, ID, date, text and reaction counts when present |
+| get-reactions | Read one visible message's reactions and optionally see who reacted |
+| send-reaction | Set, add or clear your free reactions under the Send policy |
 | view-media, download-media | Verified message owner and source, photos and documents only |
 | send-message | Plain text to one resolved peer |
 | create-upload-link, send-file | Upload and send a document or JPEG/PNG photo to an allowed peer |
@@ -74,6 +76,22 @@ definitions are registered. New definitions are excluded by default.
 Protected text sends accept only `chatId` and `text`. Attachments accept `chatId`, `uploadId`, an optional `caption` and `photo` (true for JPEG/PNG photos). Upload the bytes first with `telegram-create-upload-link`. Attachments use the same Send ACL, exact single-use upload ID and caption in browser approvals, and the automatic signature in captions. Unknown arguments including
 `topicId` and `replyTo` fail validation before queuing or sending.
 After upgrading, submit any outstanding legacy approvals again.
+
+History and both message searches include `reactions` directly on each row
+that has them, with no extra Telegram calls. Each entry contains
+`emoji`, `count` and `me` (`null` when Telegram omits
+your selection). Use `telegram-get-reactions` with `chatId` and `messageId`
+for a single message. With `includeReactors: true`, the result can include
+up to 50 reactor entries when Telegram permits the list. Only peers with
+read access are shown. Paid reactions are counted only.
+
+`telegram-send-reaction` takes the same IDs and a required `emoji`. Pass
+`"👍"` or `["👍", "🔥"]` to replace your selection, set `addToExisting: true`
+to append, or pass `[]` to clear your free reactions. Custom emoji use
+`custom:<document ID>`. Telegram's account and chat limits apply.
+Reactions carry no text signature and cannot spend Stars. **Ask** shows
+the message and the exact change in chat or in the browser. Approval
+expires if the message or your selection changes.
 
 Listings return JSON in MCP text. A call examines at most 300 entries and
 takes the heavy-call slot when that budget exceeds the configured threshold.

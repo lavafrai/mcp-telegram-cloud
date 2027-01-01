@@ -1,4 +1,5 @@
 import { randomBytes, randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import type { TelegramService } from "@overpod/mcp-telegram/service";
 import { Api } from "teleproto";
@@ -9,6 +10,14 @@ import { isTelegramAuthError } from "./auth-errors.js";
 import { ChatAcl, type EditSnapshot, type MediaSnapshot } from "./chat-acl.js";
 import { logger, logUser } from "./logger.js";
 import { capMessageLimit } from "./message-limit.js";
+import {
+  planReaction,
+  type ReactionSnapshot,
+  reactionRequest,
+  reactionSummary,
+  reactionTools,
+  visibleReactors,
+} from "./message-reactions.js";
 import type { ToolDefinition, ToolDeps } from "./tool-registry.js";
 import { sanitize, textResult } from "./tools/helpers.js";
 import type { UploadStore } from "./upload-store.js";
@@ -21,6 +30,8 @@ const catalog = new Map([
   ["telegram-search-global", "global"],
   ["telegram-search-messages", "history"],
   ["telegram-read-messages", "history"],
+  ["telegram-get-reactions", "reactions"],
+  ["telegram-send-reaction", "react"],
   ["telegram-send-message", "send"],
   ["telegram-send-file", "attachment"],
   ["telegram-create-upload-link", "upload"],
@@ -83,6 +94,49 @@ export function visible(acl: ChatAcl, m: Api.Message, expected?: string) {
       e instanceof Api.MessageEntityUrl,
   );
 }
+async function inspectReactions(
+  service: TelegramService,
+  target: Target,
+  acl: ChatAcl,
+  messageId: number,
+  valid: () => boolean,
+) {
+  const client = service.getClient();
+  if (!client || !Number.isInteger(messageId) || messageId <= 0 || messageId > 0x7fffffff || !valid()) throw Error();
+  const [message] = await client.getMessages(target.input, { ids: [messageId] });
+  if (!valid() || message?.id !== messageId || !visible(acl, message, target.peer)) throw Error();
+  if (message.reactions?.min) {
+    const result = await client.invoke(new Api.messages.GetMessagesReactions({ peer: target.input, id: [messageId] }));
+    if (!valid()) throw Error();
+    if ("updates" in result) {
+      for (const update of result.updates) {
+        if (
+          update instanceof Api.UpdateMessageReactions &&
+          update.msgId === messageId &&
+          getPeerId(update.peer) === target.peer
+        ) {
+          message.reactions = update.reactions;
+          break;
+        }
+      }
+    }
+  }
+  return { client, message };
+}
+
+export async function applyApprovedReaction(
+  service: TelegramService,
+  target: Target,
+  acl: ChatAcl,
+  plan: ReactionSnapshot,
+  valid: () => boolean,
+) {
+  const { client, message } = await inspectReactions(service, target, acl, plan.messageId, valid);
+  if (!valid() || !isDeepStrictEqual(planReaction(message, plan.after), plan))
+    throw Error("Message or selection changed");
+  await client.invoke(reactionRequest(target.input, plan));
+}
+
 export async function inspectEditable(
   service: TelegramService,
   target: Target,
@@ -197,6 +251,9 @@ type Args = {
   uploadId?: string;
   caption?: string;
   photo?: boolean;
+  includeReactors?: boolean;
+  emoji?: string | string[];
+  addToExisting?: boolean;
 };
 
 const SCAN_LIMIT = 300;
@@ -318,7 +375,14 @@ async function listing(
           continue;
         }
 
-        yield { peer: getPeerId(m.peerId), id: m.id, date: m.date, text: m.message };
+        const reactions = reactionSummary(m.reactions);
+        yield {
+          peer: getPeerId(m.peerId),
+          id: m.id,
+          date: m.date,
+          text: m.message,
+          ...(reactions.length && { reactions }),
+        };
       }
     }
   }
@@ -333,7 +397,8 @@ export function protectedTool(tool: ToolDefinition): ToolDefinition | null {
     // Protected downloads must authenticate the active account before getMe.
     skipConnectionFor: undefined,
     skipRequireConnection: false,
-    strictInput: ["send", "edit", "attachment", "upload"].includes(kind),
+    strictInput: ["send", "edit", "attachment", "upload", "reactions", "react"].includes(kind),
+    ...(kind === "reactions" || kind === "react" ? reactionTools[kind] : {}),
     scanLimit: listingTool ? SCAN_LIMIT : undefined,
     ...(kind === "send"
       ? {
@@ -363,7 +428,7 @@ export function protectedTool(tool: ToolDefinition): ToolDefinition | null {
             }
           : listingTool
             ? {
-                description: `${tool.description} Returns filtered JSON. If present, pass nextCursor as cursor with unchanged filters. Scans are bounded. Narrow the date range or chat for deeper searches.`,
+                description: `${tool.description} Returns filtered JSON.${kind === "dialogs" ? "" : " Messages include reaction counts when available (me=null means unknown)."} If present, pass nextCursor as cursor with unchanged filters. Scans are bounded. Narrow the date range or chat for deeper searches.`,
                 inputSchema: {
                   ...tool.inputSchema,
                   skip: z.number().int().nonnegative().max(299).optional(),
@@ -412,10 +477,56 @@ async function enforce(
     !deps.expired?.() &&
     !deps.cancelled?.();
   if (!valid()) throw Error();
-  const target = ["media", "send", "edit", "history", "attachment"].includes(kind)
+  const target = ["media", "send", "edit", "history", "attachment", "reactions", "react"].includes(kind)
     ? await resolveTarget(telegram, a.chatId ?? "")
     : undefined;
   if (!valid() || (target && !acl.policy(target.peer).read)) throw Error();
+  if ((kind === "reactions" || kind === "react") && target) {
+    const { send } = acl.policy(target.peer);
+    if (!a.messageId || (kind === "react" && send === "deny")) throw Error();
+    const { client, message } = await inspectReactions(telegram, target, acl, a.messageId, valid);
+    if (!valid()) throw Error();
+    if (kind === "reactions") {
+      const reactions = reactionSummary(message.reactions);
+      let reactors: ReturnType<typeof visibleReactors> | undefined;
+      if (a.includeReactors && message.reactions?.canSeeList && reactions.length) {
+        const list = await client.invoke(
+          new Api.messages.GetMessageReactionsList({ peer: target.input, id: message.id, limit: 50 }),
+        );
+        if (!valid()) throw Error();
+        reactors = visibleReactors(list, acl);
+      }
+      audit("read");
+      return textResult(sanitize(JSON.stringify({ peer: target.peer, id: message.id, reactions, reactors })));
+    }
+    if (a.emoji === undefined) throw Error();
+    const plan = planReaction(message, a.emoji, a.addToExisting);
+    if (send === "ask") {
+      audit("ask");
+      if (!deps.confirmSend) {
+        acl.request(target.peer, "", { reaction: plan });
+        return textResult(
+          `Reactions unchanged. Review within five minutes at ${deps.baseUrl}/my/permissions?account=${id}. Do not retry.`,
+        );
+      }
+      const approved = await deps.confirmSend(
+        `Change your Telegram reactions?\nAccount: ${me.id}\nChat: ${target.peer}\nMessage #${plan.messageId}\nCurrent: ${plan.before.join(" ") || "none"}\nNew: ${plan.after.join(" ") || "remove all free reactions"}\nMessage text: ${JSON.stringify(plan.original)}`,
+      );
+      if (!approved) {
+        audit("denied");
+        return {
+          ...textResult("Reactions unchanged. Approval declined, expired, or unavailable. Do not retry."),
+          isError: true,
+        };
+      }
+      await applyApprovedReaction(telegram, target, acl, plan, () => valid() && acl.policy(target.peer).send === "ask");
+      audit("approved");
+    } else {
+      await client.invoke(reactionRequest(target.input, plan));
+      audit("automatic");
+    }
+    return textResult(`Updated reactions on [#${plan.messageId}]: ${plan.after.join(" ") || "cleared"}`);
+  }
   if (kind === "upload") {
     const result = await tool.handler(a, deps);
     if (!valid()) throw Error();
@@ -432,7 +543,7 @@ async function enforce(
     const body = sanitize(a.caption ?? "");
     captionText(body, send === "allow" ? signature : undefined);
     if (send === "ask") {
-      acl.request(target.peer, body, undefined, media);
+      acl.request(target.peer, body, { media });
       audit("ask");
       return textResult(
         `Not sent. Review within five minutes at ${deps.baseUrl}/my/permissions?account=${id}. Do not retry.`,
@@ -493,7 +604,7 @@ async function enforce(
     const snapshot = await inspectEditable(telegram, target, acl, me.id, a.messageId);
     if (!valid() || acl.policy(target.peer).edit !== edit) throw Error();
     if (edit === "ask") {
-      acl.request(target.peer, body, snapshot);
+      acl.request(target.peer, body, { edit: snapshot });
       audit("ask");
       return textResult(
         `Not edited. Review within five minutes at ${deps.baseUrl}/my/permissions?account=${id}. Do not retry.`,

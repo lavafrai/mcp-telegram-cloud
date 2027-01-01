@@ -10,7 +10,7 @@ import { it } from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { ElicitRequestSchema } from "@modelcontextprotocol/sdk/types.js";
+import { type CallToolResult, ElicitRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { Hono } from "hono";
 import { Api } from "teleproto";
 import { contentSecurityPolicy, securityHeaders } from "../middleware/security-headers.js";
@@ -35,10 +35,20 @@ function fixture() {
   const sent: string[] = [];
   const edited: string[] = [];
   const attachments: Api.messages.SendMedia[] = [];
+  const reactions: Api.messages.SendReaction[] = [];
   const uploads = new UploadStore(600000);
   const client = {
-    invoke: async (request: Api.messages.SendMedia) => {
-      attachments.push(request);
+    invoke: async (
+      request:
+        | Api.messages.SendMedia
+        | Api.messages.SendReaction
+        | Api.messages.GetMessageReactionsList
+        | Api.messages.GetMessagesReactions,
+    ): Promise<unknown> => {
+      if (request instanceof Api.messages.SendReaction) reactions.push(request);
+      else if (request instanceof Api.messages.SendMedia) attachments.push(request);
+      else throw Error("Unexpected request");
+      return undefined;
     },
     sendMessage: async (_: unknown, opts: { message: string; formattingEntities: unknown[] }) => {
       assert.deepEqual(opts.formattingEntities, []);
@@ -108,7 +118,7 @@ function fixture() {
     return tool.handler(args, { ...deps, ...extra });
   };
   const deny = () => acl.save({ peer: "2", read: "deny", send: "allow", signature: "" });
-  return { acl, db, sent, edited, call, deny, client, sessions, downloads, telegram, uploads, attachments };
+  return { acl, db, sent, edited, call, deny, client, sessions, downloads, telegram, uploads, attachments, reactions };
 }
 it("pins the reviewed catalog and blocks every other tool", () => {
   assert.deepEqual(
@@ -122,6 +132,7 @@ it("pins the reviewed catalog and blocks every other tool", () => {
       "create-upload-link",
       "download-media",
       "edit-message",
+      "get-reactions",
       "get-unread",
       "list-chats",
       "read-messages",
@@ -130,10 +141,239 @@ it("pins the reviewed catalog and blocks every other tool", () => {
       "search-messages",
       "send-file",
       "send-message",
+      "send-reaction",
       "view-media",
     ],
   );
 });
+const ref = { chatId: "3", messageId: 1 };
+const thumbs = new Api.ReactionEmoji({ emoticon: "👍" });
+const customId = "5123456789012345678";
+const custom = new Api.ReactionCustomEmoji({ documentId: returnBigInt(customId) });
+function reactedMessage() {
+  const m = msg(3, "visible");
+  m.reactions = new Api.MessageReactions({
+    canSeeList: true,
+    results: [
+      new Api.ReactionCount({ reaction: custom, count: 1, chosenOrder: 1 }),
+      new Api.ReactionCount({ reaction: thumbs, count: 3, chosenOrder: 0 }),
+      new Api.ReactionCount({ reaction: new Api.ReactionPaid(), count: 2 }),
+    ],
+  });
+  return m;
+}
+function json(result: CallToolResult) {
+  const block = result.content[0];
+  assert.ok(!result.isError && block.type === "text", JSON.stringify(result));
+  return JSON.parse(block.text);
+}
+
+it("includes only visible reaction summaries in history and search without extra requests", async () => {
+  const { call, deny, client } = fixture();
+  deny();
+  const hidden = msg(2, "SECRET");
+  hidden.reactions = new Api.MessageReactions({ results: [new Api.ReactionCount({ reaction: thumbs, count: 1234 })] });
+  const m = reactedMessage();
+  client.iterMessages = () => [hidden, m, msg(3, "none")];
+  client.getMessages = async () => {
+    throw Error("Unexpected per-message lookup");
+  };
+  const summary = [
+    { emoji: `custom:${customId}`, count: 1, me: true },
+    { emoji: "👍", count: 3, me: true },
+    { emoji: "⭐", count: 2, me: false, paid: true },
+  ];
+  for (const name of ["read-messages", "search-messages", "search-global"]) {
+    const { rows } = json(await call(name, { chatId: "3", query: "test" }));
+    assert.equal(rows.length, 2);
+    assert.deepEqual(rows[0].reactions, summary);
+    assert.equal(rows[1].reactions, undefined);
+  }
+  client.getMessages = async () => [m];
+  assert.deepEqual(json(await call("get-reactions", ref)), { peer: "3", id: 1, reactions: summary });
+  assert.deepEqual(json(await call("get-reactions", { ...ref, includeReactors: false })).reactions, summary);
+  client.getMessages = async () => [msg(3, "none")];
+  assert.deepEqual(json(await call("get-reactions", ref)).reactions, []);
+});
+
+it("limits reactor details to explicit requests, visible peers and Telegram's visibility flag", async () => {
+  const { call, deny, client } = fixture();
+  deny();
+  const m = reactedMessage();
+  client.getMessages = async () => [m];
+  let reads = 0;
+  client.invoke = async (request) => {
+    assert.ok(request instanceof Api.messages.GetMessageReactionsList);
+    assert.equal(request.id, 1);
+    assert.equal(request.limit, 50);
+    reads++;
+    return new Api.messages.MessageReactionsList({
+      count: 2,
+      chats: [],
+      users: [user(2), user(4)],
+      reactions: [2, 4].map(
+        (id) => new Api.MessagePeerReaction({ peerId: msg(id, "").peerId, date: 1, reaction: thumbs }),
+      ),
+    });
+  };
+  const details = () => call("get-reactions", { ...ref, includeReactors: true });
+  assert.deepEqual(json(await details()).reactors, [{ peer: "4", name: "name", emoji: "👍" }]);
+  assert.equal(json(await call("get-reactions", ref)).reactors, undefined);
+  assert.ok(m.reactions);
+  m.reactions.canSeeList = false;
+  assert.equal(json(await details()).reactors, undefined);
+  assert.equal(reads, 1);
+});
+
+it("refreshes partial counts only for a matching message and never guesses the account's selection", async () => {
+  const { call, client, acl } = fixture();
+  const m = msg(3, "partial");
+  m.reactions = new Api.MessageReactions({
+    min: true,
+    results: [new Api.ReactionCount({ reaction: thumbs, count: 3 })],
+  });
+  client.iterMessages = () => [m];
+  client.getMessages = async () => [m];
+  acl.save({ peer: "3", read: "allow", send: "allow", signature: "" });
+  assert.equal(json(await call("read-messages", { chatId: "3" })).rows[0].reactions[0].me, null);
+  let peer = 4;
+  client.invoke = async (request) => {
+    assert.ok(request instanceof Api.messages.GetMessagesReactions);
+    const reactions = reactedMessage().reactions;
+    assert.ok(reactions);
+    return { updates: [new Api.UpdateMessageReactions({ peer: msg(peer, "").peerId, msgId: 1, reactions })] };
+  };
+  assert.equal((await call("send-reaction", { ...ref, emoji: "🔥", addToExisting: true })).isError, true);
+  peer = 3;
+  assert.equal(json(await call("get-reactions", ref)).reactions[0].me, true);
+});
+
+it("sets, appends in chosen order, deduplicates and clears free reactions on the checked peer", async () => {
+  const { acl, call, client, sent, reactions } = fixture();
+  const m = reactedMessage();
+  client.getMessages = async () => [m];
+  acl.save({ peer: "3", read: "allow", send: "allow", signature: "" });
+  const set = (emoji: string | string[], addToExisting = false) =>
+    call("send-reaction", { ...ref, emoji, addToExisting });
+  assert.equal((await set("🔥")).isError, undefined);
+  assert.equal((await set(["👍", "🔥", "🔥"], true)).isError, undefined);
+  assert.equal((await set([])).isError, undefined);
+  assert.equal((await set(["❤️", "❤"])).isError, undefined);
+  assert.equal((await set([], true)).isError, true);
+  assert.equal((await set("⭐")).isError, true);
+  assert.equal((await set("custom:9223372036854775808")).isError, true);
+  assert.equal(reactions.length, 4);
+  assert.ok(reactions[0].peer instanceof Api.InputPeerUser);
+  assert.equal(reactions[0].peer.userId.toString(), "3");
+  assert.equal(reactions[0].msgId, 1);
+  const fire = new Api.ReactionEmoji({ emoticon: "🔥" });
+  assert.deepEqual(reactions[0].reaction, [fire]);
+  assert.deepEqual(reactions[1].reaction, [thumbs, custom, fire]);
+  assert.deepEqual(reactions[2].reaction, []);
+  assert.deepEqual(reactions[3].reaction, [new Api.ReactionEmoji({ emoticon: "❤" })]);
+  assert.deepEqual(sent, []);
+});
+
+it("enforces Send and Read independently and rejects hidden, mismatched and stale reaction targets", async () => {
+  const { call, deny, client, sessions, reactions, acl } = fixture();
+  const args = { ...ref, emoji: "🔥" };
+  const react = () => call("send-reaction", args);
+  deny();
+  acl.save({ peer: "3", read: "allow", send: "deny", signature: "" });
+  assert.equal((await react()).isError, true);
+  assert.equal((await call("get-reactions", ref)).isError, undefined);
+  acl.save({ peer: "3", read: "allow", send: "allow", signature: "" });
+  const forwarded = msg(3, "hidden");
+  forwarded.fwdFrom = new Api.MessageFwdHeader({ date: 1 });
+  for (const name of ["get-reactions", "send-reaction"]) {
+    assert.equal((await call(name, { ...args, chatId: "@alias" })).isError, true);
+    for (const m of [msg(4, "wrong chat"), Object.assign(msg(3, "wrong ID"), { id: 2 }), forwarded]) {
+      client.getMessages = async () => [m];
+      assert.equal((await call(name, args)).isError, true);
+    }
+  }
+  client.getMessages = async () => {
+    sessions.getActiveAccountId = () => 1;
+    return [msg(3, "changed")];
+  };
+  assert.equal((await react()).isError, true);
+  assert.deepEqual(reactions, []);
+  assert.deepEqual(acl.pending(), []);
+});
+
+it("rechecks the session and Send policy before applying in-chat reaction approvals", async () => {
+  const { call, acl, reactions } = fixture();
+  const args = { ...ref, emoji: "👍" };
+  let cancelled = false;
+  const aborted = await call("send-reaction", args, {
+    cancelled: () => cancelled,
+    confirmSend: async () => {
+      cancelled = true;
+      return true;
+    },
+  });
+  assert.equal(aborted.isError, true);
+  const revoked = await call("send-reaction", args, {
+    confirmSend: async () => {
+      acl.save({ peer: "3", read: "allow", send: "deny", signature: "" });
+      return true;
+    },
+  });
+  assert.equal(revoked.isError, true);
+  assert.deepEqual(reactions, []);
+  assert.deepEqual(acl.pending(), []);
+});
+
+it("binds browser approval to the exact reaction change and rejects stale or replayed requests", async () => {
+  const { acl, call, client, sessions, reactions, sent } = fixture();
+  const m = reactedMessage();
+  m.message = "<b>message</b>";
+  client.getMessages = async () => [m];
+  const sid = "a".repeat(64);
+  const app = createMyRoutes({
+    sessions,
+    oauth: { getBrowserSessionUser: (v: string) => (v === sid ? "owner" : null) },
+  } as unknown as MyRoutesDeps);
+  const headers = { origin: config.issuer, cookie: `tg_sid=${sid}` };
+  const queue = async () => {
+    const result = await call("send-reaction", { ...ref, emoji: [] });
+    assert.match(JSON.stringify(result), /permissions/);
+    return acl.pending()[0].id;
+  };
+  const post = (request: string, action = "approve") =>
+    app.request("/permissions", {
+      method: "POST",
+      headers,
+      body: new URLSearchParams({
+        action,
+        request,
+        attachment: "attachment",
+        revision: String(acl.revision()),
+        emoji: "🔥",
+      }),
+    });
+  let id = await queue();
+  const html = await (await app.request("/permissions", { headers })).text();
+  assert.match(html, /&lt;b&gt;message/);
+  assert.match(html, /Remove all free reactions/);
+  assert.match(html, /👍/);
+  assert.equal((await post(id, "reject")).status, 303);
+  id = await queue();
+  m.message = "changed";
+  assert.equal((await post(id)).status, 409);
+  id = await queue();
+  m.reactions = undefined;
+  assert.equal((await post(id)).status, 409);
+  assert.equal(reactions.length, 0);
+  m.reactions = reactedMessage().reactions;
+  id = await queue();
+  assert.equal((await post(id)).status, 303);
+  assert.equal((await post(id)).status, 409);
+  assert.equal(reactions.length, 1);
+  assert.deepEqual(reactions[0].reaction, []);
+  assert.deepEqual(sent, []);
+});
+
 it("treats a zero dialog offset as no date filter", async () => {
   const { call, client } = fixture();
   const original = client.iterDialogs;
@@ -244,11 +484,12 @@ it("negotiates approval with the MCP client and fails closed on unsuccessful pro
     inChatApprovalClients: config.inChatApprovalClients,
     toolTimeoutMs: config.toolTimeoutMs,
   };
-  const send = TOOLS.find((t) => t.name === "telegram-send-message");
-  assert.ok(send);
-  const tool = protectedTool(send);
-  async function run(mode: string) {
-    const { acl, sent, telegram, sessions } = fixture();
+  async function run(mode: string, react = false) {
+    const name = react ? "telegram-send-reaction" : "telegram-send-message";
+    const send = TOOLS.find((t) => t.name === name);
+    assert.ok(send);
+    const tool = protectedTool(send);
+    const { acl, sent, reactions, telegram, sessions } = fixture();
     config.inChatApproval = mode !== "disabled";
     config.inChatApprovalClients = new Set(mode === "empty" ? [] : ["trusted"]);
     config.toolTimeoutMs = mode === "timeout" ? 2000 : 10000;
@@ -283,13 +524,20 @@ it("negotiates approval with the MCP client and fails closed on unsuccessful pro
     try {
       await Promise.all([server.connect(s), client.connect(c)]);
       const result = await client.callTool({
-        name: "telegram-send-message",
-        arguments: { chatId: "3", text: "hello" },
+        name,
+        arguments: react ? { ...ref, emoji: "🔥" } : { chatId: "3", text: "hello" },
       });
       const browser = ["disabled", "empty", "unlisted", "unsupported"].includes(mode);
       assert.equal(prompts, browser ? 0 : 1, mode + JSON.stringify(result));
-      if (!browser) assert.match(prompt, /Account: 111\nRecipient: 3\nText: "hello"/);
-      assert.deepEqual(sent, mode === "accept" ? ["hello"] : [], mode);
+      if (!browser)
+        assert.match(
+          prompt,
+          react
+            ? /Account: 111\nChat: 3\nMessage #1\nCurrent: none\nNew: 🔥/
+            : /Account: 111\nRecipient: 3\nText: "hello"/,
+        );
+      assert.deepEqual(sent, !react && mode === "accept" ? ["hello"] : [], mode);
+      assert.equal(reactions.length, react && mode === "accept" ? 1 : 0, mode);
       assert.equal(acl.pending().length, browser ? 1 : 0, mode);
       assert.equal(result.isError === true, !browser && mode !== "accept", mode);
     } finally {
@@ -311,6 +559,7 @@ it("negotiates approval with the MCP client and fails closed on unsuccessful pro
       "timeout",
     ])
       await run(mode);
+    for (const mode of ["unsupported", "unlisted", "accept", "unchecked", "decline"]) await run(mode, true);
   } finally {
     Object.assign(config, prior);
   }
