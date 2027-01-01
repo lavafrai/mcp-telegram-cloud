@@ -96,8 +96,12 @@ export const PermissionsPage: FC<{
         {pending.map((r) => (
           <section>
             <p>
-              {r.edit ? t("Edit in", "Редактировать в") : t("Send to", "Получатель")} <bdi>{names.get(r.peer)}</bdi>{" "}
-              <code>{r.peer}</code>
+              {r.reaction
+                ? t("Reactions in", "Реакции в чате")
+                : r.edit
+                  ? t("Edit in", "Редактировать в")
+                  : t("Send to", "Получатель")}{" "}
+              <bdi>{names.get(r.peer)}</bdi> <code>{r.peer}</code>
             </p>
             {r.edit && (
               <>
@@ -114,7 +118,27 @@ export const PermissionsPage: FC<{
                 {r.media.size} bytes)
               </p>
             )}
-            <pre dir="auto">{r.body}</pre>
+            {r.reaction ? (
+              <>
+                <p>
+                  {t("Message", "Сообщение")} #{r.reaction.messageId}
+                </p>
+                <pre dir="auto">{r.reaction.original || t("(No text)", "(Без текста)")}</pre>
+                <p>
+                  {t("Your reactions", "Ваши реакции")} · {r.reaction.before.join(" ") || t("None", "Нет")}
+                </p>
+                <p>
+                  <strong>
+                    {r.reaction.after.length
+                      ? t("Set reactions", "Установить реакции")
+                      : t("Remove all free reactions", "Снять все бесплатные реакции")}
+                  </strong>{" "}
+                  {r.reaction.after.join(" ")}
+                </p>
+              </>
+            ) : (
+              <pre dir="auto">{r.body}</pre>
+            )}
             <form method="post">
               {hidden}
               <input type="hidden" name="request" value={r.id} />
@@ -122,7 +146,11 @@ export const PermissionsPage: FC<{
                 {t("Reject", "Отклонить")}
               </button>
               <button type="submit" name="action" value="approve">
-                {r.edit ? t("Edit once", "Редактировать один раз") : t("Send once", "Отправить один раз")}
+                {r.reaction
+                  ? t("Apply once", "Применить один раз")
+                  : r.edit
+                    ? t("Edit once", "Редактировать один раз")
+                    : t("Send once", "Отправить один раз")}
               </button>
             </form>
           </section>
@@ -130,8 +158,8 @@ export const PermissionsPage: FC<{
         <h2>{t("Account defaults", "По умолчанию для аккаунта")}</h2>
         <p>
           {t(
-            "Denying read blocks sending and editing. Automatic sends and edits include the signature. Saving a rule cancels pending requests and download links.",
-            "Запрет чтения блокирует отправку и редактирование. Автоматические сообщения и правки подписываются. Сохранение правила отменяет ожидающие запросы и ссылки на скачивание.",
+            "Denying read blocks all writes. Send also controls setting and removing reactions. Automatic messages and edits include the signature. Saving a rule cancels pending requests and download links.",
+            "Запрет чтения блокирует любые изменения. Право на отправку также разрешает ставить и снимать реакции. Автоматические сообщения и правки подписываются. Сохранение правила отменяет ожидающие запросы и ссылки на скачивание.",
           )}
         </p>
         <form method="post">

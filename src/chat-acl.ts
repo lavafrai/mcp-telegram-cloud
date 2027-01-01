@@ -1,13 +1,17 @@
 import type { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import { decryptSecret, encryptSecret } from "./crypto.js";
+import { type ReactionSnapshot, reactionSnapshot } from "./message-reactions.js";
 
 export const defaultSignature = "— Отправлено ИИ-ассистентом";
 export const peerPattern = /^-?[1-9]\d{0,18}$/;
 type Rule = { peer: string; read: string; send: string; edit: string; signature: string };
 export type EditSnapshot = { messageId: number; original: string; date: number; editDate: number | null };
 export type MediaSnapshot = { uploadId: string; name: string; size: number; photo: boolean };
-type Pending = { id: string; peer: string; body: string; expires: number; edit?: EditSnapshot; media?: MediaSnapshot };
+type Approval = { edit?: EditSnapshot; media?: MediaSnapshot; reaction?: ReactionSnapshot };
+type Pending = { id: string; peer: string; body: string; expires: number };
+const supportedApproval =
+  "(id GLOB 'approval2:*' OR id GLOB 'approval3-edit:*' OR id GLOB 'approval3-media:*' OR id GLOB 'approval4-reaction:*')";
 
 export function migrateAcl(db: Database) {
   db.exec(`
@@ -96,17 +100,20 @@ export class ChatAcl {
       this.db.run("DELETE FROM chat_pending WHERE scope=?", [this.scope]);
     })();
   }
-  request(peer: string, text: string, edit?: EditSnapshot, media?: MediaSnapshot) {
+  request(peer: string, text: string, details: Approval = {}) {
+    const { edit, media, reaction } = details;
+    if ([edit, media, reaction].filter(Boolean).length > 1) throw Error("Ambiguous approval");
+    const prefix = reaction ? "approval4-reaction" : edit ? "approval3-edit" : media ? "approval3-media" : "approval2";
     this.db.transaction(() => {
       this.db.run("DELETE FROM chat_pending WHERE expires<=?", [Date.now()]);
       if (this.policy(peer)[edit ? "edit" : "send"] !== "ask" || this.pending().length >= 20)
         throw Error("Cannot queue");
       this.db.run("INSERT INTO chat_pending VALUES(?,?,?,?,?,?)", [
-        `${edit ? "approval3-edit" : media ? "approval3-media" : "approval2"}:${randomUUID()}`,
+        `${prefix}:${randomUUID()}`,
         this.scope,
         this.attachment,
         peer,
-        encryptSecret(JSON.stringify({ text, ...(edit && { edit }), ...(media && { media }) })),
+        encryptSecret(JSON.stringify({ text, edit, media, reaction })),
         Date.now() + 300000,
       ]);
     })();
@@ -114,7 +121,7 @@ export class ChatAcl {
   pending() {
     const rows = this.db
       .query(
-        "SELECT id,peer,body,expires FROM chat_pending WHERE scope=? AND attachment=? AND expires>? AND (id GLOB 'approval2:*' OR id GLOB 'approval3-edit:*' OR id GLOB 'approval3-media:*') ORDER BY expires",
+        `SELECT id,peer,body,expires FROM chat_pending WHERE scope=? AND attachment=? AND expires>? AND ${supportedApproval} ORDER BY expires`,
       )
       .all(this.scope, this.attachment, Date.now()) as Pending[];
     return rows.flatMap((r) => {
@@ -126,6 +133,7 @@ export class ChatAcl {
             body: decoded.text,
             ...(decoded.edit && { edit: decoded.edit }),
             ...(decoded.media && { media: decoded.media }),
+            ...(decoded.reaction && { reaction: decoded.reaction }),
           },
         ];
       } catch {
@@ -136,7 +144,7 @@ export class ChatAcl {
   take(id: string) {
     const row = this.db
       .query(
-        "DELETE FROM chat_pending WHERE id=? AND (id GLOB 'approval2:*' OR id GLOB 'approval3-edit:*' OR id GLOB 'approval3-media:*') AND scope=? AND attachment=? AND expires>? RETURNING peer,body",
+        `DELETE FROM chat_pending WHERE id=? AND ${supportedApproval} AND scope=? AND attachment=? AND expires>? RETURNING peer,body`,
       )
       .get(id, this.scope, this.attachment, Date.now()) as Pending | null;
     if (!row) throw Error("Invalid request");
@@ -148,9 +156,15 @@ export class ChatAcl {
 
 // Wrap before encryptSecret, whose no-key path passes through plaintext.
 // Legacy unframed requests expire within five minutes and cannot be approved.
-function pendingBody(id: string, body: string): { text: string; edit?: EditSnapshot; media?: MediaSnapshot } {
+function pendingBody(id: string, body: string): { text: string } & Approval {
   const decoded = JSON.parse(decryptSecret(body));
   if (typeof decoded?.text !== "string") throw Error("Invalid approval");
+  if (id.startsWith("approval4-reaction:")) {
+    if (decoded.text !== "" || decoded.edit !== undefined || decoded.media !== undefined)
+      throw Error("Invalid reaction approval");
+    return { text: "", reaction: reactionSnapshot.parse(decoded.reaction) };
+  }
+  if (decoded.reaction !== undefined) throw Error("Unexpected reaction");
   if (id.startsWith("approval2:") && decoded.edit === undefined && decoded.media === undefined)
     return { text: decoded.text };
   if (id.startsWith("approval3-media:")) {

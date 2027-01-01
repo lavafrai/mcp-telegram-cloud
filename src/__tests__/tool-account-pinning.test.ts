@@ -65,13 +65,31 @@ async function setup(protectedMode = false) {
       const { returnBigInt } = await import("teleproto/Helpers.js");
       return new Api.User({ id: returnBigInt(42), accessHash: returnBigInt(5) });
     }
+    // History cursors are bound to a single connected client.
+    readonly client = {
+      async *iterMessages() {
+        const { Api } = await import("teleproto");
+        const { returnBigInt } = await import("teleproto/Helpers.js");
+        const peerId = new Api.PeerUser({ userId: returnBigInt(42) });
+        const reaction = new Api.ReactionEmoji({ emoticon: "🔥" });
+        for (const id of [3, 2, 1]) {
+          const results = [new Api.ReactionCount({ reaction, count: id, chosenOrder: 0 })];
+          yield new Api.Message({
+            id,
+            date: 1,
+            peerId,
+            message: "hello",
+            reactions: new Api.MessageReactions({ results }),
+          });
+        }
+      },
+      sendMessage: async (_: unknown, opts: { message: string }) => {
+        done.push(opts.message);
+        return { id: 5 };
+      },
+    };
     getClient() {
-      return {
-        sendMessage: async (_: unknown, opts: { message: string }) => {
-          done.push(opts.message);
-          return { id: 5 };
-        },
-      };
+      return this.client;
     }
     async deleteMessages(_chatId: string, ids: number[]) {
       done.push(this.session);
@@ -143,12 +161,40 @@ async function setup(protectedMode = false) {
 const textOf = (r: Result) => r.content[0]?.text ?? "";
 
 describe("a tool call stays with the account it was made for", () => {
+  it("returns reactions inline across MCP history pages and both searches using only iterMessages", async () => {
+    const t = await setup(true);
+    const page = async (name: string, params: Record<string, unknown>) => {
+      const result = await t.call(name, { ...params, limit: 2 });
+      assert.ok(!result.isError, textOf(result));
+      const { rows, nextCursor } = JSON.parse(textOf(result));
+      for (const row of rows) {
+        assert.deepEqual(row.reactions, [{ emoji: "🔥", count: row.id, me: true }]);
+      }
+      return { rows, nextCursor };
+    };
+    for (const name of ["telegram-read-messages", "telegram-search-messages", "telegram-search-global"]) {
+      const params = {
+        ...(name !== "telegram-search-global" && { chatId: "42" }),
+        ...(name !== "telegram-read-messages" && { query: "hello" }),
+      };
+      const first = await page(name, params);
+      assert.equal(first.rows.length, 2);
+      assert.ok(first.nextCursor);
+      const last = await page(name, { ...params, cursor: first.nextCursor });
+      assert.equal(last.rows.length, 1);
+      assert.equal(last.rows[0].id, 1);
+    }
+  });
+
   it("protects the real MCP catalog and applies policy changes to an open session", async () => {
     const t = await setup(true);
     const { tools } = (await t.rpc("tools/list", {})) as unknown as {
       tools: { name: string; annotations: { readOnlyHint: boolean } }[];
     };
-    assert.equal(tools.length, 15);
+    assert.equal(tools.length, 17);
+    assert.equal(tools.find((x) => x.name === "telegram-get-reactions")?.annotations.readOnlyHint, true);
+    assert.equal(tools.find((x) => x.name === "telegram-send-reaction")?.annotations.readOnlyHint, false);
+    assert.ok(!tools.some((x) => x.name === "telegram-send-paid-reaction"));
     assert.equal(tools.find((x) => x.name === "telegram-send-message")?.annotations.readOnlyHint, false);
     assert.ok(!tools.some((x) => x.name === "telegram-forward-message"));
     let checked = false;
@@ -161,6 +207,18 @@ describe("a tool call stays with the account it was made for", () => {
       downloadId: "dl_0123456789abcdef0123456789abcdef",
     });
     assert.ok(checked, "even ticket reads must connect before protected getMe");
+    for (const fields of [
+      {},
+      { emoji: "" },
+      { emoji: "⭐" },
+      { emoji: "text" },
+      { emoji: "👍", paid: true },
+      { emoji: "👍", messageId: 2 ** 32 + 1 },
+    ]) {
+      const rejected = await t.call("telegram-send-reaction", { chatId: "42", messageId: 1, ...fields });
+      assert.equal(rejected.isError, true);
+      assert.match(textOf(rejected), /validation error/i);
+    }
     const send = () => t.call("telegram-send-message", { chatId: "@target", text: "hello" });
     for (const field of ["topicId", "replyTo", "parseMode", "quoteText", "effect", "signature"]) {
       const rejected = await t.call("telegram-send-message", { chatId: "@target", text: "hello", [field]: 42 });

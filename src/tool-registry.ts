@@ -658,7 +658,7 @@ export function registerAllTools(server: McpServer, tools: readonly ToolDefiniti
             const budget = toolBudgetMs(tool.name);
             const expires = budget > 0 ? Date.now() + budget : Infinity;
             const confirmSend =
-              tool.name === "telegram-send-message" &&
+              (tool.name === "telegram-send-message" || tool.name === "telegram-send-reaction") &&
               appConfig.inChatApproval &&
               opts.clientId &&
               appConfig.inChatApprovalClients.has(opts.clientId) &&
@@ -675,7 +675,14 @@ export function registerAllTools(server: McpServer, tools: readonly ToolDefiniti
                           requestedSchema: {
                             type: "object",
                             properties: {
-                              confirm: { type: "boolean", title: "Send this exact message", default: false },
+                              confirm: {
+                                type: "boolean",
+                                title:
+                                  tool.name === "telegram-send-reaction"
+                                    ? "Apply this reaction change"
+                                    : "Send this exact message",
+                                default: false,
+                              },
                             },
                             required: ["confirm"],
                           },
